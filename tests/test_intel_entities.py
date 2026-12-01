@@ -194,6 +194,31 @@ def test_deep_crawl_persists_people_relationships_and_evidence(intel_conn):
     assert intel_conn.execute("SELECT count(*) AS n FROM people").fetchone()["n"] == 4
 
 
+@pytest.mark.parametrize("sitemap_finds_team", [True, False])
+def test_recent_crawler_evidence_saves_a_homepage_fetch_with_team_coverage(
+    intel_conn, monkeypatch, sitemap_finds_team,
+):
+    import filter as legacy_screening
+    from intel.util import utc_now
+
+    domain = "vexlor.ai"
+    company_id, _ = entities.upsert_company(intel_conn, domain=domain)
+    home = f"https://{domain}/"
+    cache = legacy_screening.Fetch(url=home, status=200, crawled_at=utc_now(),
+                                   text="Vexlor builds cybersecurity software for enterprise teams.")
+    monkeypatch.setattr(legacy_screening, "load_crawler_fetches", lambda _: {domain: cache})
+    fetcher = FakeFetcher()
+    sitemap = f"https://{domain}/sitemap.xml"
+    fetcher.pages[sitemap] = f"<urlset><url><loc>https://{domain}/team</loc></url></urlset>" if sitemap_finds_team else ""
+    result = website.deep_crawl_company(intel_conn, company_id, fetcher=fetcher)
+    assert result["homepage_reused"] == sitemap_finds_team
+    assert (home in fetcher.requested) != sitemap_finds_team
+    assert fetcher.requested.count(sitemap) == 1
+    assert result["linkedin_found"] >= 2
+    snapshots = intel_conn.execute("SELECT page_kind FROM website_snapshots WHERE company_id=?", (company_id,)).fetchall()
+    assert any(s["page_kind"] == "home" for s in snapshots) != sitemap_finds_team
+
+
 def test_crawl_priority_and_exploration_queue(intel_conn):
     for i in range(30):
         cid, _ = entities.upsert_company(intel_conn, domain=f"synthetic-{i}.ai")

@@ -62,6 +62,7 @@ class EnrichmentResult:
     external_run_id: str = ""
     error: str = ""
     validated: bool = True
+    cost_reported: bool = True
 
 
 @dataclass
@@ -231,6 +232,54 @@ DEFAULT_APIFY_MAPPING = {
                                                    "end_year": "endYear"}},
 }
 
+HARVEST_PROFILE_ACTOR = "harvestapi/linkedin-profile-scraper"
+HARVEST_PROFILE_INPUT = {"queries": "{urls}", "profileScraperMode": "Profile details no email ($4 per 1k)"}
+
+
+def _profile_date(value: Any) -> str:
+    if not isinstance(value, dict):
+        value = str(value or "").strip()
+        return value if re.fullmatch(r"\d{4}(?:-\d{2}(?:-\d{2})?)?", value) else ""
+    year, month = value.get("year"), value.get("month")
+    if not isinstance(year, int) or not 1900 <= year <= 2100:
+        return ""
+    months = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+    if isinstance(month, str):
+        month = months.index(month[:3].lower()) + 1 if month[:3].lower() in months else 0
+    return f"{year:04d}-{month:02d}" if isinstance(month, int) and 1 <= month <= 12 else str(year)
+
+
+def _harvest_profile(item: dict[str, Any]) -> dict[str, Any]:
+    profile = map_actor_item(item, {
+        "full_name": "name", "headline": "headline", "summary": "about",
+        "linkedin_url": "linkedinUrl",
+        "publications": {"path": "publications", "fields": {"title": "title", "url": "link"}},
+        "honors": {"path": "honorsAndAwards", "fields": {"title": "title", "issuer": "issuedBy"}},
+    })
+    profile["location"] = _dig(item, "location.parsed.text") or _dig(item, "location.linkedinText") or ""
+    positions = {}
+    for field_name in ("experience", "currentPosition"):
+        for role in item.get(field_name) or []:
+            if not isinstance(role, dict) or not role.get("companyName"):
+                continue
+            start, end = _profile_date(role.get("startDate")), _profile_date(role.get("endDate"))
+            key = (str(role["companyName"]).strip().casefold(), str(role.get("position") or "").strip().casefold())
+            if field_name == "currentPosition" and any(p["is_current"] for k, p in positions.items() if k[:2] == key):
+                continue
+            positions[(*key, start)] = {
+                "organization": role["companyName"], "title": role.get("position"),
+                "start_date": start, "end_date": end,
+                "is_current": field_name == "currentPosition" or not end,
+                "description": role.get("description"),
+            }
+    profile["positions"] = list(positions.values())
+    profile["education"] = [{
+        "institution": school.get("schoolName"), "degree": school.get("degree"),
+        "field_of_study": school.get("fieldOfStudy"), "start_year": _profile_date(school.get("startDate")),
+        "end_year": _profile_date(school.get("endDate")),
+    } for school in item.get("education") or [] if isinstance(school, dict)]
+    return normalize_profile(profile)
+
 
 def map_actor_item(item: dict[str, Any], mapping: dict[str, Any]) -> dict[str, Any]:
     profile: dict[str, Any] = {}
@@ -238,10 +287,10 @@ def map_actor_item(item: dict[str, Any], mapping: dict[str, Any]) -> dict[str, A
         if isinstance(spec, str):
             profile[target] = _dig(item, spec)
         elif isinstance(spec, dict):
-            values = _dig(item, spec.get("path", "")) or []
+            values = _dig(item, spec.get("path", ""))
             profile[target] = [
                 {field_: _dig(entry, source) for field_, source in spec.get("fields", {}).items()}
-                for entry in values if isinstance(entry, dict)
+                for entry in (values if isinstance(values, list) else []) if isinstance(entry, dict)
             ]
     return normalize_profile(profile)
 
@@ -255,15 +304,19 @@ class ApifyLinkedInProvider:
     def __init__(self, *, opener=None):
         self.token = os.getenv("APIFY_API_TOKEN", "").strip()
         self.actor_id = os.getenv("APIFY_LINKEDIN_ACTOR_ID", "").strip()
+        self.harvest = self.actor_id.replace("~", "/") == HARVEST_PROFILE_ACTOR
         self.enabled_flag = as_bool(os.getenv("APIFY_ENRICHMENT_ENABLED", "false"))
         self.validated = as_bool(os.getenv("APIFY_MAPPING_VALIDATED", "false"))
-        self.max_concurrent = int(os.getenv("APIFY_MAX_CONCURRENT_RUNS", "3") or 3)
+        self.max_concurrent = int(os.getenv("APIFY_MAX_CONCURRENT_RUNS", "1") or 1)
+        self.batch_size = max(1, min(100, int(os.getenv("APIFY_PROFILE_BATCH_SIZE", "10") or 10)))
         self.daily_limit = int(os.getenv("APIFY_DAILY_PROFILE_LIMIT", "100") or 100)
         budget = os.getenv("APIFY_MONTHLY_BUDGET_USD", "").strip()
         self.monthly_budget = float(budget) if budget else None
         self.cost_per_profile = float(os.getenv("APIFY_ESTIMATED_COST_PER_PROFILE_USD", "0.01") or 0.01)
-        self.input_template = loads(os.getenv("APIFY_LINKEDIN_INPUT_TEMPLATE", ""), None) or {"profileUrls": "{urls}"}
-        self.mapping = loads(os.getenv("APIFY_LINKEDIN_OUTPUT_MAPPING", ""), None) or DEFAULT_APIFY_MAPPING
+        self.input_template = loads(os.getenv("APIFY_LINKEDIN_INPUT_TEMPLATE", ""), None) or (
+            HARVEST_PROFILE_INPUT if self.harvest else {"profileUrls": "{urls}"}
+        )
+        self.mapping = loads(os.getenv("APIFY_LINKEDIN_OUTPUT_MAPPING", ""), None)
         self._opener = opener or urllib.request.urlopen
 
     def status(self) -> ProviderStatus:
@@ -304,45 +357,62 @@ class ApifyLinkedInProvider:
         status = self.status()
         if not status.enabled:
             return [EnrichmentResult(r.person_id, "error", error=status.reason) for r in requests]
-        urls = [classify_linkedin(r.linkedin_url).canonical_url for r in requests]
+        urls = list(dict.fromkeys(classify_linkedin(r.linkedin_url).canonical_url for r in requests))
+        path = f"/acts/{self.actor_id.replace('/', '~')}/runs"
+        if self.monthly_budget is not None:
+            path += f"?maxTotalChargeUsd={self.estimate_cost(len(urls)):g}"
         try:
-            run = self._call("POST", f"/acts/{self.actor_id.replace('/', '~')}/runs", self._render_input(urls))
+            run = self._call("POST", path, self._render_input(urls))
         except (urllib.error.URLError, OSError, ValueError) as exc:
             return [EnrichmentResult(r.person_id, "error", error=f"apify submit failed: {exc}"[:300]) for r in requests]
         run_id = str((run or {}).get("data", {}).get("id", ""))
+        if not run_id:
+            return [EnrichmentResult(r.person_id, "error", error="Apify returned no run ID") for r in requests]
         return [EnrichmentResult(r.person_id, "pending", external_run_id=run_id) for r in requests]
 
     def poll(self, external_run_id, requests):
         try:
             run = (self._call("GET", f"/actor-runs/{external_run_id}") or {}).get("data", {})
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            return [EnrichmentResult(r.person_id, "error", error=f"apify poll failed: {exc}"[:300]) for r in requests]
+        except (urllib.error.URLError, OSError, ValueError):
+            return None  # Retry this run. Starting another could charge twice.
         state = str(run.get("status", ""))
-        if state in {"READY", "RUNNING"}:
+        if state not in {"SUCCEEDED", "FAILED", "TIMED-OUT", "ABORTED"}:
             return None
-        if state != "SUCCEEDED":
-            return [EnrichmentResult(r.person_id, "error", error=f"apify run {state}") for r in requests]
+        finished_age = age_days(run.get("finishedAt"))
+        if finished_age is not None and finished_age * 86400 < 10:
+            return None  # Apify can report preliminary billing immediately after completion.
+        cost_reported = run.get("usageTotalUsd") is not None
         cost = float(run.get("usageTotalUsd") or 0.0)
+        share = cost / max(len(requests), 1)
+        if state != "SUCCEEDED":
+            return [EnrichmentResult(r.person_id, "error", error=f"apify run {state}",
+                                     cost_usd=share, cost_reported=cost_reported) for r in requests]
         try:
             items = self._call("GET", f"/datasets/{run.get('defaultDatasetId')}/items?clean=true") or []
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            return [EnrichmentResult(r.person_id, "error", error=f"apify dataset failed: {exc}"[:300]) for r in requests]
-        by_url: dict[str, dict] = {}
+        except (urllib.error.URLError, OSError, ValueError):
+            return None
+        by_url: dict[str, tuple[dict, dict]] = {}
         for item in items if isinstance(items, list) else []:
-            mapped = map_actor_item(item, self.mapping)
-            if mapped["linkedin_url"]:
-                by_url[mapped["linkedin_url"]] = (mapped, item)
-        share = cost / max(len(requests), 1)
+            if not isinstance(item, dict) or item.get("error"):
+                continue
+            mapped = (_harvest_profile(item) if self.harvest and not self.mapping
+                      else map_actor_item(item, self.mapping or DEFAULT_APIFY_MAPPING))
+            url = mapped["linkedin_url"]
+            if not url and self.harvest and isinstance(item.get("publicIdentifier"), str):
+                url = classify_linkedin(f"https://www.linkedin.com/in/{item['publicIdentifier']}").canonical_url
+            if url:
+                by_url[url] = ({**mapped, "linkedin_url": url}, item)
         results = []
         for request in requests:
             key = classify_linkedin(request.linkedin_url).canonical_url
             if key in by_url:
                 profile, raw = by_url[key]
                 results.append(EnrichmentResult(request.person_id, "ok", profile=profile, raw=raw, cost_usd=share,
-                                                external_run_id=external_run_id, validated=self.validated))
+                                                cost_reported=cost_reported, external_run_id=external_run_id,
+                                                validated=self.validated))
             else:
                 results.append(EnrichmentResult(request.person_id, "not_found", cost_usd=share,
-                                                external_run_id=external_run_id))
+                                                cost_reported=cost_reported, external_run_id=external_run_id))
         return results
 
 
@@ -411,6 +481,29 @@ def record_usage(conn, provider: str, operation: str, *, units: int = 1, cost_us
     )
 
 
+def _reserve_apify_run(conn, provider, run_id: str, count: int, job_id: str) -> None:
+    conn.execute(
+        "INSERT INTO provider_usage(usage_id,provider,operation,units,cost_usd,occurred_at,job_id,detail_json) "
+        "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(usage_id) DO NOTHING",
+        (stable_id("apify", run_id), "apify", "profile_lookup", count, provider.estimate_cost(count),
+         utc_now(), job_id, dumps({"run_id": run_id, "cost_state": "estimated"})),
+    )
+
+
+def _reconcile_apify_run(conn, run_id: str, results: list[EnrichmentResult], job_id: str) -> None:
+    if not results or not all(result.cost_reported for result in results):
+        return
+    # Existing in-flight single-profile runs may predate the reservation.
+    # A zero-unit upsert adds their missing cost without counting them twice.
+    conn.execute(
+        "INSERT INTO provider_usage(usage_id,provider,operation,units,cost_usd,occurred_at,job_id,detail_json) "
+        "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(usage_id) DO UPDATE SET "
+        "cost_usd=excluded.cost_usd, detail_json=excluded.detail_json",
+        (stable_id("apify", run_id), "apify", "profile_lookup", 0, sum(r.cost_usd for r in results),
+         utc_now(), job_id, dumps({"run_id": run_id, "cost_state": "reported"})),
+    )
+
+
 # --------------------------------------------------------------- state machine
 
 def _set_state(conn, person_id: str, provider: str, state: str, **fields: Any) -> None:
@@ -470,9 +563,9 @@ def request_enrichment(conn, person_id: str, *, reason: str = "", force: bool = 
         return {"person_id": person_id, "state": "manual_review_required", "reason": "no_linkedin_url"}
     existing = conn.execute("SELECT * FROM person_enrichment WHERE person_id=? AND provider=?",
                             (person_id, provider.name)).fetchone()
+    if existing and (existing["state"] == "running" or (existing["state"] == "queued" and not force)):
+        return {"person_id": person_id, "state": existing["state"], "reason": "already_in_progress"}
     if existing and not force:
-        if existing["state"] in {"queued", "running"}:
-            return {"person_id": person_id, "state": existing["state"], "reason": "already_in_progress"}
         if existing["state"] in TERMINAL_OK and existing["next_refresh_at"] and existing["next_refresh_at"] > utc_now():
             return {"person_id": person_id, "state": existing["state"], "reason": "fresh",
                     "next_refresh_at": existing["next_refresh_at"]}
@@ -480,7 +573,8 @@ def request_enrichment(conn, person_id: str, *, reason: str = "", force: bool = 
                estimated_cost_usd=provider.estimate_cost(1))
     job_id = jobs.enqueue(conn, "founder_enrichment", "enrich_person",
                           {"person_id": person_id, "provider": provider.name, "reason": reason},
-                          coalesce_key=f"enrich:{person_id}:{provider.name}")
+                          coalesce_key=f"enrich:{person_id}:{provider.name}",
+                          priority=20 if reason.startswith("manual:") else 100)
     return {"person_id": person_id, "state": "queued", "job_id": job_id}
 
 
@@ -503,6 +597,8 @@ def run_enrichment(conn, person_id: str, *, provider: PersonEnrichmentProvider |
         results = provider.poll(row["external_run_id"], [request])
         if results is None:
             return {"state": "running", "retry_after_seconds": 60}
+        if isinstance(provider, ApifyLinkedInProvider):
+            _reconcile_apify_run(conn, row["external_run_id"], results, job_id)
     else:
         ok, why = budget_check(conn, provider, 1)
         if not ok:
@@ -510,25 +606,147 @@ def run_enrichment(conn, person_id: str, *, provider: PersonEnrichmentProvider |
             return {"state": "queued", "retry_after_seconds": 3600, "reason": why}
         _set_state(conn, person_id, provider.name, "running")
         results = provider.submit([request])
-        record_usage(conn, provider.name, "profile_lookup", units=1,
-                     cost_usd=sum(r.cost_usd for r in results), job_id=job_id, detail={"person_id": person_id})
+        if isinstance(provider, ApifyLinkedInProvider) and results and results[0].status == "pending":
+            _reserve_apify_run(conn, provider, results[0].external_run_id, 1, job_id)
+        elif not isinstance(provider, ApifyLinkedInProvider):
+            record_usage(conn, provider.name, "profile_lookup", units=1,
+                         cost_usd=sum(r.cost_usd for r in results), job_id=job_id, detail={"person_id": person_id})
     result = results[0] if results else EnrichmentResult(person_id, "error", error="empty provider response")
+    return _apply_enrichment_result(conn, provider.name, result, row, config)
+
+
+def start_apify_batch(conn, provider: ApifyLinkedInProvider, person_id: str, job_id: str) -> dict:
+    """Use one paid actor run for ready profile jobs and enqueue one poller."""
+    from . import db, jobs
+
+    if db.is_postgres(conn):
+        locked = conn.execute("SELECT pg_try_advisory_xact_lock(hashtext(?)) AS locked",
+                              (f"{db.schema_name()}:apify_batch",)).fetchone()["locked"]
+        if not locked:
+            return {"state": "queued", "retry_after_seconds": 5}
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+    row = conn.execute("SELECT * FROM person_enrichment WHERE person_id=? AND provider='apify'", (person_id,)).fetchone()
+    if row and row["state"] in {"queued", "running"} and not provider.status().enabled:
+        return {"state": row["state"], "retry_after_seconds": 3600, "reason": provider.status().reason}
+    if not row or row["state"] != "queued":
+        # Existing single-profile jobs can still be in flight during rollout.
+        if row and row["state"] == "running" and row["external_run_id"]:
+            return run_enrichment(conn, person_id, provider=provider, job_id=job_id)
+        return {"state": row["state"] if row else "not_requested"}
+
+    person = entities.get_person(conn, person_id)
+    canonical = classify_linkedin(person["linkedin_url"]).canonical_url if person and person["status"] == "active" else ""
+    if not canonical:
+        _set_state(conn, person_id, provider.name, "manual_review_required", failure_reason="no active LinkedIn profile")
+        return {"state": "manual_review_required"}
+    requests = [EnrichmentRequest(person_id, person["full_name"], canonical)]
+    peers = []
+    urls = {canonical}
+    if provider.batch_size > 1:
+        lock = " FOR UPDATE OF j SKIP LOCKED" if db.is_postgres(conn) else ""
+        candidates = conn.execute(
+            "SELECT j.job_id, p.person_id, p.full_name, p.linkedin_url FROM jobs j "
+            "JOIN person_enrichment e ON j.coalesce_key='enrich:' || e.person_id || ':apify' "
+            "JOIN people p ON p.person_id=e.person_id WHERE j.job_type='enrich_person' "
+            "AND j.status='queued' AND j.run_after<=? AND e.provider='apify' AND e.state='queued' "
+            f"AND p.status='active' AND p.person_id<>? ORDER BY j.priority, j.run_after LIMIT ?{lock}",
+            (utc_now(), person_id, provider.batch_size - 1),
+        ).fetchall()
+        selected = {person_id}
+        for candidate in candidates:
+            url = classify_linkedin(candidate["linkedin_url"]).canonical_url
+            if url and candidate["person_id"] not in selected:
+                requests.append(EnrichmentRequest(candidate["person_id"], candidate["full_name"], url))
+                peers.append(candidate["job_id"])
+                urls.add(url)
+                selected.add(candidate["person_id"])
+    while requests:
+        ok, reason = budget_check(conn, provider, len(urls))
+        if ok:
+            break
+        if len(requests) == 1 or not reason.startswith(("daily profile limit", "monthly budget")):
+            return {"state": "queued", "reason": reason,
+                    "retry_after_seconds": 30 if reason.startswith("concurrent") else 3600}
+        requests.pop()
+        peers.pop()
+        urls = {request.linkedin_url for request in requests}
+
+    results = provider.submit(requests)
+    result = results[0]
+    if result.status != "pending":
+        # Keep peer jobs queued. One failing submission should not consume
+        # every person's retries at once.
+        return _apply_enrichment_result(conn, provider.name, result, row, settings.get(conn, "enrichment"))
+    run_id = result.external_run_id
+    _reserve_apify_run(conn, provider, run_id, len(urls), job_id)
+    for request in requests:
+        _set_state(conn, request.person_id, provider.name, "running", external_run_id=run_id)
+    for peer in peers:
+        jobs.complete(conn, peer, {"state": "running", "external_run_id": run_id})
+    jobs.enqueue(conn, "founder_enrichment", "poll_apify_batch", {
+        "run_id": run_id, "actor_id": provider.actor_id,
+        "profiles": {request.person_id: request.linkedin_url for request in requests},
+    }, idempotency_key=f"poll_apify:{run_id}", delay_seconds=30, priority=15)
+    return {"state": "running", "external_run_id": run_id, "profiles": len(urls)}
+
+
+def finish_apify_batch(conn, provider: ApifyLinkedInProvider, payload: dict, job_id: str) -> dict:
+    from . import jobs
+
+    if not provider.status().enabled or provider.actor_id != payload["actor_id"]:
+        return {"state": "running", "retry_after_seconds": 3600, "reason": "original Apify actor unavailable"}
+    requests = [EnrichmentRequest(pid, "", url) for pid, url in payload["profiles"].items()]
+    run_id = payload["run_id"]
+    results = provider.poll(run_id, requests)
+    if results is None:
+        return {"state": "running", "retry_after_seconds": 60}
+    _reconcile_apify_run(conn, run_id, results, job_id)
+    config = settings.get(conn, "enrichment")
+    urls = payload["profiles"]
+    applied = []
+    for result in results:
+        row = conn.execute("SELECT * FROM person_enrichment WHERE person_id=? AND provider='apify'",
+                           (result.person_id,)).fetchone()
+        if not row or row["state"] != "running" or row["external_run_id"] != run_id:
+            continue
+        person = entities.get_person(conn, result.person_id)
+        if not person or person["status"] != "active" or person["linkedin_url"] != urls[result.person_id]:
+            _set_state(conn, result.person_id, provider.name, "manual_review_required",
+                       failure_reason="LinkedIn profile changed during enrichment", external_run_id="")
+            continue
+        outcome = _apply_enrichment_result(conn, provider.name, result, row, config)
+        if outcome["state"] in TERMINAL_OK or outcome["state"] == "unchanged":
+            applied.append(result.person_id)
+        if outcome.get("retry_after_seconds"):
+            jobs.enqueue(conn, "founder_enrichment", "enrich_person",
+                         {"person_id": result.person_id, "provider": provider.name},
+                         coalesce_key=f"enrich:{result.person_id}:apify",
+                         delay_seconds=outcome["retry_after_seconds"])
+    return {"state": "finished", "person_ids": applied}
+
+
+def _apply_enrichment_result(conn, provider_name: str, result: EnrichmentResult, row, config: dict) -> dict:
+    person_id = result.person_id
     if result.status == "pending":
-        _set_state(conn, person_id, provider.name, "running", external_run_id=result.external_run_id)
+        _set_state(conn, person_id, provider_name, "running", external_run_id=result.external_run_id)
         return {"state": "running", "retry_after_seconds": 30}
     retries = int(row["retry_count"]) if row else 0
     if result.status == "error":
         retries += 1
         state = "failed" if retries >= int(config["max_retries"]) else "queued"
-        _set_state(conn, person_id, provider.name, state, retry_count=retries, failure_reason=result.error[:300])
-        return {"state": state, "error": result.error, "retry_after_seconds": 600 * retries}
+        _set_state(conn, person_id, provider_name, state, retry_count=retries, failure_reason=result.error[:300],
+                   actual_cost_usd=(float(row["actual_cost_usd"]) if row else 0.0) + result.cost_usd,
+                   external_run_id="")
+        return {"state": state, "error": result.error, "retry_after_seconds": 600 * retries if state == "queued" else 0}
     if result.status == "not_found":
-        _set_state(conn, person_id, provider.name, "manual_review_required",
+        _set_state(conn, person_id, provider_name, "manual_review_required", external_run_id="",
+                   actual_cost_usd=(float(row["actual_cost_usd"]) if row else 0.0) + result.cost_usd,
                    failure_reason="provider returned no profile for this URL")
         return {"state": "manual_review_required"}
-    return apply_profile(conn, person_id, provider.name, result.profile or {}, raw=result.raw,
+    return apply_profile(conn, person_id, provider_name, result.profile or {}, raw=result.raw,
                          cost_usd=result.cost_usd, validated=result.validated,
-                         provenance="synthetic" if provider.name == "mock" else f"licensed:{provider.name}")
+                         provenance="synthetic" if provider_name == "mock" else f"licensed:{provider_name}")
 
 
 def apply_profile(conn, person_id: str, provider_name: str, profile: dict[str, Any], *, raw: Any = None,
@@ -538,12 +756,20 @@ def apply_profile(conn, person_id: str, provider_name: str, profile: dict[str, A
     profile = normalize_profile(profile)
     digest = content_hash(profile)
     now = observed_at or utc_now()
-    previous = conn.execute(
-        "SELECT * FROM person_snapshots WHERE person_id=? AND provider=? ORDER BY observed_at DESC LIMIT 1",
-        (person_id, provider_name),
-    ).fetchone()
     row = conn.execute("SELECT * FROM person_enrichment WHERE person_id=? AND provider=?",
                        (person_id, provider_name)).fetchone()
+    last_hash = row["last_content_hash"] if row else ""
+    previous = conn.execute(
+        "SELECT * FROM person_snapshots WHERE person_id=? AND provider=? "
+        "ORDER BY CASE WHEN content_hash=? THEN 0 ELSE 1 END, observed_at DESC LIMIT 1",
+        (person_id, provider_name, last_hash),
+    ).fetchone()
+    # Older runs stored unvalidated snapshots with the same provenance as
+    # applied ones. The recorded failure reason also handles those rows.
+    previous_unvalidated = previous and (
+        previous["provenance"].startswith("unvalidated:")
+        or (row and row["failure_reason"].startswith("provider output mapping not validated"))
+    )
     count = (int(row["enrichment_count"]) if row else 0) + 1
     first = (row["first_enriched_at"] if row and row["first_enriched_at"] else now)
     interval = refresh_interval_days(conn, person_id)
@@ -551,23 +777,32 @@ def apply_profile(conn, person_id: str, provider_name: str, profile: dict[str, A
     completeness = profile_completeness(profile)
     actual = (float(row["actual_cost_usd"]) if row else 0.0) + float(cost_usd)
 
-    if previous and previous["content_hash"] == digest:
-        _set_state(conn, person_id, provider_name, previous_state(row) or "successfully_enriched",
+    if previous and previous["content_hash"] == digest and not previous_unvalidated and validated:
+        _set_state(conn, person_id, provider_name,
+                   "successfully_enriched" if completeness >= 0.5 else "partially_enriched",
                    last_enriched_at=now, enrichment_count=count, next_refresh_at=next_refresh,
-                   actual_cost_usd=actual, failure_reason="")
+                   actual_cost_usd=actual, failure_reason="", retry_count=0, external_run_id="", last_content_hash=digest)
         return {"state": "unchanged", "snapshot_id": previous["snapshot_id"], "events": []}
 
     snapshot_id = new_id("psnap")
     conn.execute(
         "INSERT INTO person_snapshots(snapshot_id,person_id,provider,observed_at,content_hash,normalized_json,raw_ref,"
         "provenance,created_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(person_id,provider,content_hash) DO NOTHING",
-        (snapshot_id, person_id, provider_name, now, digest, dumps(profile), "", provenance, utc_now()),
+        (snapshot_id, person_id, provider_name, now, digest, dumps(profile), "",
+         provenance if validated else f"unvalidated:{provenance}", utc_now()),
     )
+    snapshot = conn.execute(
+        "SELECT snapshot_id,provenance FROM person_snapshots WHERE person_id=? AND provider=? AND content_hash=?",
+        (person_id, provider_name, digest),
+    ).fetchone()
+    snapshot_id = snapshot["snapshot_id"]
+    if validated and snapshot["provenance"].startswith("unvalidated:"):
+        conn.execute("UPDATE person_snapshots SET provenance=? WHERE snapshot_id=?", (provenance, snapshot_id))
     if not validated:
         _set_state(conn, person_id, provider_name, "manual_review_required", last_enriched_at=now,
                    enrichment_count=count, first_enriched_at=first, completeness=completeness,
                    last_content_hash=digest, actual_cost_usd=actual,
-                   failure_reason="provider output mapping not validated; snapshot stored, not applied")
+                   external_run_id="", failure_reason="provider output mapping not validated; snapshot stored, not applied")
         return {"state": "manual_review_required", "snapshot_id": snapshot_id, "events": []}
 
     verification = "self_reported"
@@ -612,21 +847,18 @@ def apply_profile(conn, person_id: str, provider_name: str, profile: dict[str, A
                 (stable_id("ach", person_id, sub_kind, item["title"].lower()), person_id, sub_kind, item["title"],
                  item.get("issuer", ""), item.get("year", ""), item.get("url", ""), provider_name, verification, utc_now()),
             )
-    events = detect_career_events(conn, person_id, loads(previous["normalized_json"], {}) if previous else None,
-                                  profile, from_snapshot=previous["snapshot_id"] if previous else "",
+    prior_applied = previous if not previous_unvalidated else None
+    events = detect_career_events(conn, person_id, loads(prior_applied["normalized_json"], {}) if prior_applied else None,
+                                  profile, from_snapshot=prior_applied["snapshot_id"] if prior_applied else "",
                                   to_snapshot=snapshot_id)
     state = "successfully_enriched" if completeness >= 0.5 else "partially_enriched"
     _set_state(conn, person_id, provider_name, state, last_enriched_at=now, first_enriched_at=first,
                enrichment_count=count, completeness=completeness, next_refresh_at=next_refresh,
-               last_content_hash=digest, actual_cost_usd=actual, failure_reason="", retry_count=0)
+               last_content_hash=digest, actual_cost_usd=actual, failure_reason="", retry_count=0, external_run_id="")
     entities.refresh_person_completeness(conn, person_id)
     # Marks the person dirty for the incremental scoring sweep.
     conn.execute("UPDATE people SET updated_at=? WHERE person_id=?", (utc_now(), person_id))
     return {"state": state, "snapshot_id": snapshot_id, "events": events}
-
-
-def previous_state(row) -> str:
-    return row["state"] if row and row["state"] in TERMINAL_OK else ""
 
 
 def _apply_identifiers(conn, person_id: str, identifiers: dict[str, str], source: str) -> None:

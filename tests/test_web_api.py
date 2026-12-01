@@ -132,6 +132,7 @@ def test_classifications_are_server_paginated(monkeypatch):
 
     monkeypatch.setattr(web_api, "query_classifications", query)
     monkeypatch.setattr(web_api, "hidden_domain_set", lambda domains: set())
+    monkeypatch.setattr(web_api, "_with_claude", lambda rows: rows)
     # Needs Review carries a score floor, so its total comes from a filtered
     # count rather than the cached bucket counts -- otherwise the pager would
     # advertise pages of unreadable rows the query will not return.

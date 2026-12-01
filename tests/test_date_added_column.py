@@ -5,11 +5,14 @@ updated_at is refreshed by every re-screen, so a column built on it dates
 every long-standing record as today -- which is worse than no column.
 """
 
+from functools import partial
 from pathlib import Path
 
 import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 
+import classification_store
 import web_api
 
 client = TestClient(web_api.app)
@@ -54,16 +57,30 @@ def test_the_corpus_query_selects_the_date_it_needs():
     assert "classified_at" in body
 
 
-def test_corpus_rows_actually_carry_a_first_seen_date():
-    rows = client.get("/api/corpus/zone?bucket=investable&page_size=25").json()
-    for row in rows.get("rows") or []:
-        assert "classified_at" in row
+@pytest.fixture
+def classified_at(tmp_path, monkeypatch):
+    database = tmp_path / "classifications.sqlite3"
+    monkeypatch.delenv("CLASSIFICATION_DATABASE_URL", raising=False)
+    monkeypatch.delenv("PIPELINE_DATABASE_URL", raising=False)
+    for name in ("query_classifications", "classification_bucket_counts", "query_source_classifications",
+                 "source_bucket_counts", "claude_decisions_for_domains", "connect_store"):
+        monkeypatch.setattr(web_api, name, partial(getattr(classification_store, name), path=database))
+    monkeypatch.setattr(web_api, "_count_cache", None)
+    seen = "2026-01-05T14:00:00Z"
+    classification_store.upsert_classifications(pd.DataFrame([{
+        "domain": "date-added-synthetic.app", "routing_bucket": "priority",
+        "content_source": web_api.CORPUS_SOURCES["zone"][0], "screened_at": seen,
+        "rule_score": 80,
+    }]), path=database)
+    return seen
 
 
-def test_classification_rows_carry_a_first_seen_date():
-    rows = client.get("/api/classifications?bucket=all&page_size=25").json()
-    for row in rows.get("rows") or []:
-        assert "classified_at" in row
+@pytest.mark.parametrize("path", ("/api/corpus/zone?bucket=investable", "/api/classifications?bucket=all"))
+def test_listing_carries_the_first_screening_date(path, classified_at):
+    rows = client.get(f"{path}&page_size=25").json()["rows"]
+    assert [(row["domain"], row["classified_at"]) for row in rows] == [
+        ("date-added-synthetic.app", classified_at)
+    ]
 
 
 def test_calendar_days_not_elapsed_hours():

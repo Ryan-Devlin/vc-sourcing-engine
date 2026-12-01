@@ -99,6 +99,11 @@ unknown), freshness, data gap, founder gap, investor interest and mandate
 matches, independent of founder scores; threshold `min_priority`. A random
 `exploration_rate` slice of below-threshold companies is crawled too.
 
+Scheduled crawls can reuse successful crawler text from the last 24 hours
+when a live sitemap and team page yield a structurally associated founder
+profile. The crawl then skips the homepage request. Manual crawls always fetch
+the homepage. Set `deep_crawl.source_cache_max_age_hours` to `0` to turn off reuse.
+
 ## Person enrichment
 
 Interface ([`intel/enrichment.py`](../../intel/enrichment.py)):
@@ -134,28 +139,30 @@ only collects professional fields; `normalize_profile` drops everything else.
 INTEL_ENRICHMENT_PROVIDER=apify
 APIFY_ENRICHMENT_ENABLED=true
 APIFY_API_TOKEN=…                      # sent as a Bearer header, never in URLs
-APIFY_LINKEDIN_ACTOR_ID=owner/actor-name
-APIFY_MAX_CONCURRENT_RUNS=3
+APIFY_LINKEDIN_ACTOR_ID=harvestapi/linkedin-profile-scraper
+APIFY_PROFILE_BATCH_SIZE=10
+APIFY_MAX_CONCURRENT_RUNS=1
+APIFY_AUTO_ENRICH_FOUNDERS=false
 APIFY_DAILY_PROFILE_LIMIT=100
 APIFY_MONTHLY_BUDGET_USD=50
 APIFY_ESTIMATED_COST_PER_PROFILE_USD=0.01
-# Actor-specific shapes: inspect the chosen actor, then set these.
-APIFY_LINKEDIN_INPUT_TEMPLATE={"profileUrls": "{urls}"}
-APIFY_LINKEDIN_OUTPUT_MAPPING={"full_name":"fullName","headline":"headline", …}
 APIFY_MAPPING_VALIDATED=false          # set true only after checking real output
 ```
 
-Steps:
+The HarvestAPI actor has built-in input and output mapping for its profile
+details mode without email collection. Other actors can override the input
+template and dotted-path output mapping. The worker pools due jobs by
+canonical profile URL and polls each actor run once per interval. It reserves
+the estimated cost at submission, caps the run when a monthly budget is set,
+and replaces the estimate with the reported charge after completion. The
+monthly limit covers Sourcing's own recorded runs.
 
-1. Pick the actor; run it manually on 2–3 consenting test profiles.
-2. Write `APIFY_LINKEDIN_INPUT_TEMPLATE` (`"{urls}"` is replaced by the list of
-   canonical profile URLs) and `APIFY_LINKEDIN_OUTPUT_MAPPING` (canonical
-   field → dotted path; lists use `{"path": …, "fields": {…}}`, see
-   `DEFAULT_APIFY_MAPPING`).
-3. Enable with `APIFY_MAPPING_VALIDATED=false`. Results are stored as
-   snapshots but routed to `manual_review_required`, not applied.
-4. Compare those snapshots with the actor's raw output; when correct, set
-   `APIFY_MAPPING_VALIDATED=true`.
+Start with **Enrich profile** on a few approved founders with known URLs.
+With `APIFY_MAPPING_VALIDATED=false` the worker saves normalized snapshots in
+`manual_review_required`. Once you validate the output, set the flag to
+`true` and request enrichment again to populate the profile page. Set
+`APIFY_AUTO_ENRICH_FOUNDERS=true` to enqueue new founders automatically from
+deep crawls.
 
 ### Add an enrichment provider
 

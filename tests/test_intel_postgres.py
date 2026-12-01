@@ -109,3 +109,28 @@ def test_postgres_job_claim_skips_locked_rows(pg_intel):
         assert first and second and first["job_id"] != second["job_id"]
     finally:
         other.close()
+
+
+def test_postgres_apify_dispatch_claims_one_batch(pg_intel, monkeypatch):
+    from intel import enrichment, entities, jobs
+    from intel_synthetic import TOBIAS_URL
+
+    provider = enrichment.ApifyLinkedInProvider()
+    provider.enabled_flag = True
+    provider.actor_id = enrichment.HARVEST_PROFILE_ACTOR
+    provider.token = "synthetic-token"
+    calls = []
+
+    def submit(requests):
+        calls.append([r.linkedin_url for r in requests])
+        return [enrichment.EnrichmentResult(r.person_id, "pending", external_run_id="synthetic-run") for r in requests]
+
+    monkeypatch.setattr(provider, "submit", submit)
+    enrichment.set_provider_override(provider)
+    for url, name in ((MARA_URL, "Mara Quintel"), (TOBIAS_URL, "Tobias Wrenfield")):
+        pid = entities.upsert_person(pg_intel, full_name=name, identifiers={"linkedin": url})[0]
+        enrichment.request_enrichment(pg_intel, pid)
+    results = jobs.run_pending(pg_intel, queues=["founder_enrichment"])
+    assert len(results) == 1 and results[0]["result"]["profiles"] == 2
+    assert calls == [[MARA_URL, TOBIAS_URL]]
+    assert enrichment.usage_window(pg_intel, "apify", "")["units"] == 2

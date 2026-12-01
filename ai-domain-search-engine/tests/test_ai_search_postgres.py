@@ -87,7 +87,7 @@ class TestAiSearchPostgres:
             conn.close()
         os.environ.pop("AI_SEARCH_DATABASE_URL", None)
 
-    def test_domain_match_outranks_body_only_match(self):
+    def test_indexed_metadata_matches_and_body_only_does_not(self):
         conn = connect("")
         try:
             _seed_page(
@@ -112,8 +112,7 @@ class TestAiSearchPostgres:
 
         domains = [row["domain"] for row in results]
         assert "pg-search-strong.ai" in domains
-        assert "pg-search-weak.ai" in domains
-        assert domains.index("pg-search-strong.ai") < domains.index("pg-search-weak.ai")
+        assert "pg-search-weak.ai" not in domains
         assert "<mark>" in results[domains.index("pg-search-strong.ai")]["snippet"]
 
     def test_unquoted_multiword_is_exact_phrase(self):

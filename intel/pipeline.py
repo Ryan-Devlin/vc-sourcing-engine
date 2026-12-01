@@ -9,11 +9,12 @@ idempotency key, so a retried job never double-enqueues downstream work.
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from . import discovery, enrichment, entities, jobs, maintenance, mandates, rdap, scoring, settings, signals, website
-from .util import utc_now
+from .util import as_bool, utc_now
 
 
 def _hour_key() -> str:
@@ -40,12 +41,17 @@ def handle_deep_crawl(conn, payload: dict, job: dict) -> dict:
     conn.commit()
     config = settings.get(conn, "enrichment")
     roles = set(config["auto_enqueue_roles"])
+    provider = enrichment.active_provider()
+    auto_enrich = config["auto_enqueue_founders"] and (
+        provider.name != "apify" or as_bool(os.getenv("APIFY_AUTO_ENRICH_FOUNDERS", "false"))
+    )
     queued = 0
     for person_id in result.get("person_ids", []):
         rel = conn.execute("SELECT relationship_type FROM company_people WHERE company_id=? AND person_id=?",
                            (payload["company_id"], person_id)).fetchone()
-        if config["auto_enqueue_founders"] and rel and rel["relationship_type"] in roles:
-            state = enrichment.request_enrichment(conn, person_id, reason=f"deep_crawl:{result.get('crawl_id')}")
+        if auto_enrich and rel and rel["relationship_type"] in roles:
+            state = enrichment.request_enrichment(conn, person_id, provider=provider,
+                                                  reason=f"deep_crawl:{result.get('crawl_id')}")
             queued += int(state.get("state") == "queued")
         enqueue_detect(conn, "person", person_id)
     enqueue_detect(conn, "company", payload["company_id"])
@@ -54,11 +60,28 @@ def handle_deep_crawl(conn, payload: dict, job: dict) -> dict:
 
 @jobs.register("enrich_person")
 def handle_enrich_person(conn, payload: dict, job: dict) -> dict:
-    result = enrichment.run_enrichment(conn, payload["person_id"], job_id=job["job_id"])
+    provider = enrichment.active_provider()
+    if isinstance(provider, enrichment.ApifyLinkedInProvider):
+        result = enrichment.start_apify_batch(conn, provider, payload["person_id"], job["job_id"])
+    elif payload.get("provider") == "apify":
+        return {"state": "queued", "retry_after_seconds": 3600, "reason": "Apify disabled"}
+    else:
+        result = enrichment.run_enrichment(conn, payload["person_id"], provider=provider, job_id=job["job_id"])
     if result.get("retry_after_seconds"):
         return result
     if result.get("state") in enrichment.TERMINAL_OK or result.get("state") == "unchanged":
         enqueue_detect(conn, "person", payload["person_id"])
+    return result
+
+
+@jobs.register("poll_apify_batch")
+def handle_poll_apify_batch(conn, payload: dict, job: dict) -> dict:
+    provider = enrichment.active_provider()
+    if not isinstance(provider, enrichment.ApifyLinkedInProvider):
+        return {"state": "running", "retry_after_seconds": 3600, "reason": "Apify disabled"}
+    result = enrichment.finish_apify_batch(conn, provider, payload, job["job_id"])
+    for person_id in result.get("person_ids", []):
+        enqueue_detect(conn, "person", person_id)
     return result
 
 

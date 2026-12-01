@@ -679,6 +679,17 @@ def store_snapshot(conn, *, company_id: str, domain: str, page: "PageExtraction"
         conn.execute("DELETE FROM website_snapshots WHERE snapshot_id=?", (row["snapshot_id"],))
 
 
+def _fresh_crawler_evidence(domain: str, max_age_hours: float):
+    from filter import load_crawler_fetches
+
+    cached = load_crawler_fetches([domain]).get(domain)
+    if not cached or cached.error or not cached.text or normalize_domain(cached.url) != domain:
+        return None
+    age = age_days(cached.crawled_at)
+    if age is not None and age * 24 <= max_age_hours and 200 <= (cached.status or 0) < 300:
+        return cached
+    return None
+
 
 def deep_crawl_company(conn, company_id: str, *, fetcher: Fetcher | None = None, reason: str = "threshold",
                        priority: float = 0.0, max_pages: int | None = None) -> dict[str, Any]:
@@ -701,46 +712,74 @@ def deep_crawl_company(conn, company_id: str, *, fetcher: Fetcher | None = None,
         (crawl_id, company_id, domain, reason, float(priority), "running", started, started),
     )
     home_url = f"https://{domain}/"
-    home = fetcher.fetch(home_url)
-    if not home.ok:
-        home = fetcher.fetch(f"https://www.{domain}/")
-    if not home.ok:
-        conn.execute("UPDATE website_crawls SET status='failed', error=?, finished_at=? WHERE crawl_id=?",
-                     ((home.error or f"http_{home.status}")[:300], utc_now(), crawl_id))
-        return {"crawl_id": crawl_id, "status": "failed", "error": home.error or f"http_{home.status}"}
+    sitemap_cache: dict[str, list[str]] = {}
+    attempted: dict[str, tuple[PageExtraction, int] | None] = {}
 
-    final_domain = normalize_domain(home.final_url or home_url)
-    if final_domain and final_domain != domain:
-        # The site redirects to another registrable domain: same company.
-        conn.execute("UPDATE domains SET redirects_to=?, updated_at=? WHERE domain=?", (final_domain, utc_now(), domain))
-        entities.ensure_domain(conn, final_domain, company_id=company_id)
+    def read_sitemap(url):
+        host = normalize_host(url)
+        if host not in sitemap_cache:
+            response = fetcher.fetch(f"https://{host}/sitemap.xml")
+            sitemap_cache[host] = sitemap_urls(response.text, normalize_domain(url)) if response.ok else []
+        return sitemap_cache[host]
 
-    sitemap: list[str] = []
-    sm = fetcher.fetch(f"https://{normalize_host(home.final_url or home_url)}/sitemap.xml")
-    if sm.ok:
-        sitemap = sitemap_urls(sm.text, final_domain or domain)
-    pages = [home.final_url or home_url] + select_pages(home.final_url or home_url, home.text, sitemap, max_pages=max_pages)
+    def read_page(url):
+        if url not in attempted:
+            attempted[url] = None
+            if robots.allowed(url):
+                result = fetcher.fetch(url)
+                if getattr(fetcher, "delay_seconds", 0):
+                    time.sleep(float(fetcher.delay_seconds))
+                if result.ok:
+                    attempted[url] = (extract_page(result.text, result.final_url or url), result.status)
+        return attempted[url]
 
-    extractions: list[PageExtraction] = []
-    fetched = 0
+    home = None
+    pages: list[tuple[PageExtraction, int]] = []
+    cache_age = float(config["source_cache_max_age_hours"])
+    cached = (_fresh_crawler_evidence(domain, cache_age)
+              if reason != "manual" and max_pages > 1 and cache_age > 0 else None)
+    if cached:
+        # The legacy cache holds derived text, so use the sitemap to find an
+        # authoritative team page. A slim or empty team page leaves the full
+        # homepage path available, including links that the sitemap omitted.
+        candidates = select_pages(home_url, "", read_sitemap(home_url), max_pages=max_pages)
+        team = next((url for url in candidates if page_kind(url) in {"founders", "team", "leadership", "about"}), "")
+        probe = read_page(team) if team else None
+        if probe and any(p.role in {"founder", "co_founder", "ceo", "cto"} and p.linkedin_url
+                         and p.linkedin_association in {"structural", "jsonld"} for p in probe[0].people):
+            pages.append(probe)
+            pages.extend(page for url in candidates if url != team and (page := read_page(url)))
+        else:
+            cached = None
+
+    if not cached:
+        home = fetcher.fetch(home_url)
+        if not home.ok:
+            home = fetcher.fetch(f"https://www.{domain}/")
+        if not home.ok:
+            conn.execute("UPDATE website_crawls SET status='failed', error=?, finished_at=? WHERE crawl_id=?",
+                         ((home.error or f"http_{home.status}")[:300], utc_now(), crawl_id))
+            return {"crawl_id": crawl_id, "status": "failed", "error": home.error or f"http_{home.status}"}
+        final_url = home.final_url or home_url
+        final_domain = normalize_domain(final_url)
+        if final_domain and final_domain != domain:
+            conn.execute("UPDATE domains SET redirects_to=?, updated_at=? WHERE domain=?", (final_domain, utc_now(), domain))
+            entities.ensure_domain(conn, final_domain, company_id=company_id)
+        home_page = extract_page(home.text, final_url)
+        home_page.kind = "home"
+        pages.append((home_page, home.status))
+        if max_pages > 1:
+            candidates = select_pages(final_url, home.text, read_sitemap(final_url), max_pages=max_pages)
+            pages.extend(page for url in candidates if (page := read_page(url)))
+
+    extractions = [page for page, _ in pages]
+    fetched = len(extractions)
     previous_home = conn.execute(
         "SELECT content_hash FROM website_snapshots WHERE company_id=? AND page_kind='home' ORDER BY fetched_at DESC LIMIT 1",
         (company_id,),
     ).fetchone()
-    for index, url in enumerate(pages):
-        if index and not robots.allowed(url):
-            continue
-        result = home if index == 0 else fetcher.fetch(url)
-        if index and getattr(fetcher, "delay_seconds", 0):
-            time.sleep(float(fetcher.delay_seconds))
-        if not result.ok:
-            continue
-        fetched += 1
-        page = extract_page(result.text, result.final_url or url)
-        if index == 0:
-            page.kind = "home"
-        extractions.append(page)
-        store_snapshot(conn, company_id=company_id, domain=domain, page=page, status=result.status, crawl_id=crawl_id)
+    for page, http_status in pages:
+        store_snapshot(conn, company_id=company_id, domain=domain, page=page, status=http_status, crawl_id=crawl_id)
 
     people_found = 0
     linkedin_found = 0
@@ -784,11 +823,12 @@ def deep_crawl_company(conn, company_id: str, *, fetcher: Fetcher | None = None,
             linked_people.append(person_id)
 
     # Company facts from the crawl: fill gaps only.
-    combined_text = " ".join(p.text for p in extractions)[:30000]
+    combined_text = " ".join([cached.text[:15000] if cached else "", *(p.text for p in extractions)])[:30000]
     fields = classify_text(combined_text).as_fields()
-    home_page = extractions[0] if extractions else None
-    if home_page and home_page.description:
-        fields["description"] = home_page.description
+    home_page = extractions[0] if home else None
+    description = cached.description if cached else home_page.description
+    if description:
+        fields["description"] = description
     page_kinds = sorted({p.kind for p in extractions})
     fields.setdefault("facts", {})
     fields["facts"].update({"website_page_kinds": page_kinds, "website_last_crawl_id": crawl_id,
@@ -816,7 +856,7 @@ def deep_crawl_company(conn, company_id: str, *, fetcher: Fetcher | None = None,
     if home_page and previous_home and previous_home["content_hash"] != content_hash(home_page.text):
         entities.record_domain_event(conn, domain, "website_meaningful_update", now, source_provider="website_crawler",
                                      evidence={"crawl_id": crawl_id})
-    status = "needs_browser_render" if extractions and all(p.needs_render for p in extractions[:1]) and not people_found else "succeeded"
+    status = "needs_browser_render" if home_page and home_page.needs_render and not people_found else "succeeded"
     conn.execute(
         "UPDATE website_crawls SET status=?, pages_fetched=?, people_found=?, linkedin_found=?, finished_at=? WHERE crawl_id=?",
         (status, fetched, people_found, linkedin_found, utc_now(), crawl_id),
@@ -825,6 +865,7 @@ def deep_crawl_company(conn, company_id: str, *, fetcher: Fetcher | None = None,
     return {
         "crawl_id": crawl_id, "status": status, "pages_fetched": fetched, "people_found": people_found,
         "linkedin_found": linkedin_found, "person_ids": list(dict.fromkeys(linked_people)), "page_kinds": page_kinds,
+        "homepage_reused": bool(cached),
     }
 
 

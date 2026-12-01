@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import health_monitor
 
 
@@ -27,6 +29,9 @@ def _patch_common(monkeypatch, *, pipeline_running) -> None:
     monkeypatch.setattr(health_monitor, "list_manual_snapshots", lambda: [])
     monkeypatch.setattr(health_monitor, "performance_metrics", lambda: {})
     monkeypatch.setattr(health_monitor, "using_postgres", lambda *a, **k: False)
+    # These tests supply database counts and exercise health interpretation.
+    for name in ("CLASSIFICATION_DB", "QUEUE_DB", "AI_SEARCH_DB", "ZONE_DB"):
+        monkeypatch.setattr(health_monitor, name, Path(__file__))
 
 
 def test_ordinary_health_skips_remote_snapshot_validation(monkeypatch):

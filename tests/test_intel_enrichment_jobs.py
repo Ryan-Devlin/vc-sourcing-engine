@@ -44,9 +44,12 @@ class _FakeHTTP:
     def __init__(self, routes):
         self.routes = routes
         self.requests = []
+        self.bodies = []
 
     def __call__(self, request, timeout=30):
         self.requests.append((request.get_method(), request.full_url, request.headers))
+        if request.data:
+            self.bodies.append(json.loads(request.data))
         for fragment, body in self.routes.items():
             if fragment in request.full_url:
                 return _Resp(body)
@@ -107,6 +110,64 @@ def test_apify_validated_mapping_applies_profile(intel_conn, monkeypatch):
     assert {e["event_type"] for e in result["events"]} >= {"founded_company", "became_founder"}
     row = enrichment.enrichment_state(intel_conn, pid)[0]
     assert row["actual_cost_usd"] == pytest.approx(0.02)
+
+
+def test_apify_worker_batches_harvest_profiles_and_reconciles_cost(intel_conn, monkeypatch):
+    from intel import queries
+
+    monkeypatch.setenv("APIFY_ENRICHMENT_ENABLED", "true")
+    monkeypatch.setenv("APIFY_API_TOKEN", "synthetic-token")
+    monkeypatch.setenv("APIFY_LINKEDIN_ACTOR_ID", enrichment.HARVEST_PROFILE_ACTOR)
+    monkeypatch.setenv("APIFY_MAPPING_VALIDATED", "true")
+    monkeypatch.setenv("APIFY_MONTHLY_BUDGET_USD", "0.025")
+    item = {
+        "linkedinUrl": TOBIAS_URL, "headline": "Robotics founder", "about": "Builds robots",
+        "location": {"parsed": {"text": "Boston, MA"}},
+        "experience": [{"companyName": "Vexlor", "position": "Founder", "startDate": {"year": 2024, "month": "Mar"}}],
+        "currentPosition": [{"companyName": "Vexlor", "position": "Founder"}],
+        "education": [{"schoolName": "Synthetic University", "endDate": {"year": 2021}}],
+    }
+    http = _FakeHTTP({
+        "/acts/harvestapi~linkedin-profile-scraper/runs": {"data": {"id": "batch-synthetic"}},
+        "/actor-runs/batch-synthetic": {"data": {"status": "SUCCEEDED", "defaultDatasetId": "batch-items", "usageTotalUsd": 0.018}},
+        "/datasets/batch-items/items": [
+            {"linkedinUrl": "https://www.linkedin.com/in/wrong-synthetic", "originalQuery": {"query": MARA_URL}},
+            item,
+        ],
+    })
+    provider = ApifyLinkedInProvider(opener=http)
+    enrichment.set_provider_override(provider)
+    tobias = _person(intel_conn)
+    mara = _person(intel_conn, MARA_URL, "Mara Quintel")
+    enrichment.request_enrichment(intel_conn, mara)
+    enrichment.request_enrichment(intel_conn, tobias, reason="manual:test")
+    submitted = jobs.run_pending(intel_conn, queues=["founder_enrichment"], max_jobs=4)
+    assert len(submitted) == 1 and submitted[0]["result"]["profiles"] == 2
+    assert "maxTotalChargeUsd=0.02" in http.requests[0][1]
+    assert http.bodies == [{"queries": [TOBIAS_URL, MARA_URL],
+                            "profileScraperMode": enrichment.HARVEST_PROFILE_INPUT["profileScraperMode"]}]
+    assert enrichment.usage_window(intel_conn, "apify", "") == {"units": 2, "cost_usd": 0.02}
+    intel_conn.execute("UPDATE jobs SET run_after=? WHERE job_type='poll_apify_batch'", (days_ago(1),))
+    [finished] = jobs.run_pending(intel_conn, queues=["founder_enrichment"])
+    assert finished["result"]["person_ids"] == [tobias]
+    assert len(http.requests) == 3
+    assert enrichment.usage_window(intel_conn, "apify", "") == {"units": 2, "cost_usd": 0.018}
+    assert not enrichment.budget_check(intel_conn, provider, 1)[0]
+    assert enrichment.enrichment_state(intel_conn, mara)[0]["state"] == "manual_review_required"
+    profile = queries.person_detail(intel_conn, tobias)
+    assert profile["headline"] == "Robotics founder" and profile["biography"] == "Builds robots"
+    assert [(job["title"], job["start_date"]) for job in profile["employment"]] == [("Founder", "2024-03")]
+    assert profile["education"][0]["end_year"] == "2021"
+
+
+def test_validate_a_previously_staged_identical_profile(intel_conn):
+    person_id = _person(intel_conn)
+    profile = profiles()[TOBIAS_URL]
+    staged = enrichment.apply_profile(intel_conn, person_id, "apify", profile, validated=False)
+    result = enrichment.apply_profile(intel_conn, person_id, "apify", profile, validated=True)
+    assert result["snapshot_id"] == staged["snapshot_id"]
+    assert result["state"] in enrichment.TERMINAL_OK
+    assert intel_conn.execute("SELECT count(*) AS n FROM employment_history").fetchone()["n"] > 0
 
 
 def test_apify_daily_budget_blocks_further_runs(intel_conn, monkeypatch):

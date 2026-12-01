@@ -24,6 +24,7 @@ DEFAULTS: dict[str, Any] = {
         "max_pages": 8,
         "exploration_rate": 0.10,
         "refresh_days": 30,
+        "source_cache_max_age_hours": 24,
         "respect_robots": True,
         "delay_seconds": 1.0,
         "weights": {
