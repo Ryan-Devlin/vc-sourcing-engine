@@ -1,0 +1,122 @@
+# Operations: setup, deployment, running the pipeline
+
+## Local development
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-dev.txt -e "ai-domain-search-engine[test]" -e "zone-universe[test]"
+(cd webapp && npm ci && npm run build)
+PYTHONPATH="$PWD/ai-domain-search-engine/src:$PWD/zone-universe/src:$PWD" \
+  .venv/bin/uvicorn web_api:app --port 8501
+```
+
+Open `http://localhost:8501/#intel`, log in with the existing admin password,
+and you are the owner of the `default` workspace. With no database variables
+set the intel store is `data/intel.sqlite3` (`INTEL_SQLITE_PATH` overrides).
+
+Demo without any external calls (synthetic data only):
+
+```bash
+INTEL_ENRICHMENT_PROVIDER=mock .venv/bin/python -m intel.worker --once
+```
+
+(The mock provider has no fixtures outside tests, so enrichment requests end
+in `manual_review_required`; use the test fixtures in
+`tests/intel_synthetic.py` to see a full run.)
+
+Tests:
+
+```bash
+PYTHONPATH="$PWD/ai-domain-search-engine/src:$PWD/zone-universe/src:$PWD" \
+  .venv/bin/python -m pytest tests/test_intel_*.py -q
+# Postgres parity (CI runs this automatically):
+TEST_DATABASE_URL=postgresql://… .venv/bin/python -m pytest tests/test_intel_postgres.py -q
+```
+
+## Environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `INTEL_DATABASE_URL` | unset → reuse `CLASSIFICATION_DATABASE_URL` / `DATABASE_URL` / `PIPELINE_DATABASE_URL`; `sqlite` forces local | Intel store |
+| `INTEL_DB_SCHEMA` | `intel` | Postgres schema name |
+| `INTEL_DB_POOL_SIZE` | 4 | Dedicated pool size per process |
+| `INTEL_SQLITE_PATH` (or legacy `GLASSWING_INTEL_DB`) | `data/intel.sqlite3` | Local SQLite path |
+| `INTEL_SESSION_SECRET` | derived from admin password | Member-cookie HMAC key. **Set in production.** |
+| `INTEL_DEFAULT_WORKSPACE_SLUG` / `_NAME` / `INTEL_DEFAULT_FIRM_NAME` | `default` | The workspace the admin login maps to |
+| `INTEL_WORKER_IN_WEB` | false | Run the worker loop inside the web service |
+| `INTEL_WORKER_INTERVAL_SECONDS` / `INTEL_WORKER_BATCH` | 30–60 / 25 | Worker cadence |
+| `INTEL_BRIDGE_MIN_WORDS` / `INTEL_BRIDGE_MIN_FIT` | 40 / 25 | Which legacy screening rows are bridged |
+| `INTEL_RDAP_ENABLED` / `_DAILY_LIMIT` / `_MIN_INTERVAL_SECONDS` | true / 300 / 1.5 | RDAP lookups for tracked companies |
+| `INTEL_ZONE_BRIDGE` | auto | Zone worker records CZDS first-seen dates (auto = only with shared Postgres) |
+| `INTEL_RETAIN_*_DAYS` | 14/90/30/400/30 | Retention for jobs, dead jobs, provider runs, usage, failed LLM calls |
+| `INTEL_SCORE_FRESHNESS_STEP` | 5 | Points a time-only score change must move before it is recorded |
+| `INTEL_ENRICHMENT_PROVIDER` | unset → disabled | `apify` or `mock` |
+| `APIFY_*` | see PROVIDERS.md | Apify adapter |
+| `INTEL_LLM_ENABLED`, `INTEL_LLM_MODEL`, `INTEL_LLM_MODEL_<TASK>` | false / `claude-opus-5-5` | Optional LLM layer (uses `ANTHROPIC_API_KEY`) |
+| `CRUNCHBASE_API_KEY`, `INTEL_ACCELERATOR_SOURCES`, `INTEL_UNIVERSITY_SOURCES`, `INTEL_RESEARCH_PROVIDER` | unset | Extension points; inert until implemented |
+
+## Deployment (Railway)
+
+The intel layer needs no new infrastructure. On first use it runs
+`CREATE SCHEMA IF NOT EXISTS intel` and its tables in the existing Postgres
+(additive only; nothing in `public`, `pipeline`, `ai_search` or
+`zone_universe` changes). Migration is lazy, on the first `/api/intel` write
+or worker start, not at web boot.
+
+1. Set `INTEL_SESSION_SECRET` on `web`.
+2. Choose where jobs run:
+   - **Dedicated worker (recommended):** a new service using
+     `railway.intel-worker.json` (`python -m intel.worker`) with the same DB
+     variables as `web`. Respects the platform-wide pause
+     (`runtime_control.automation_enabled`).
+   - **In-process:** `INTEL_WORKER_IN_WEB=true` on `web` for low volume.
+3. Storage: the bridges copy only retained companies. Watch volume headroom
+   (`health_monitor`) after the first `legacy_screening` backfill, which
+   pages through the whole classification table 500 rows per hour by
+   default. Trigger more batches from Research → *Run* if you want it faster.
+4. Backups: `backup_database.py` includes the `intel` schema once it exists
+   (the table list is derived from the migrations). Run it once after first
+   use to confirm an `intel` archive appears.
+
+## Running and inspecting the pipeline
+
+- **Scheduler tick** (`pipeline.tick`, hourly keys): runs every available
+  discovery provider, schedules deep crawls (threshold + exploration), daily
+  enrichment refresh, hourly dirty-entity sweep, daily freshness rescore.
+- **Queues:** `domain_discovery`, `deep_crawl`, `founder_enrichment`,
+  `signal_detection`, `score_calculation`, `mandate_evaluation`, …
+  (`jobs.QUEUES`). `python -m intel.worker --queues deep_crawl` dedicates a
+  worker to one queue.
+- **Retries:** exponential backoff with jitter (30 s doubling, 1 h cap);
+  `dead` after `max_attempts` (dead-letter). Retry or cancel from Research →
+  Jobs or `POST /api/intel/jobs/{id}/retry|cancel`. Expired leases return to
+  the queue automatically.
+- **Idempotency:** scheduled work uses `idempotency_key` (at most once per
+  window); follow-up work uses `coalesce_key` (merged only while still
+  waiting, so a change after a run started is never lost).
+
+## Recompute scores
+
+- One entity: `POST /api/intel/entities/{type}/{id}/recompute`.
+- Everything of a type: `POST /api/intel/scoring/recompute?entity_type=company`
+  (batched jobs).
+- After changing the default config: automatic batch jobs.
+- Mandate results: `POST /api/intel/mandates/{id}/evaluate` (or `?inline=true`
+  for small sets). Companies are also re-evaluated whenever they are rescored.
+
+## Review historical scores
+
+`GET /api/intel/entities/{type}/{id}/score-history` lists every run (config,
+engine version, score, coverage, state, trigger, time). `GET
+/api/intel/score-runs/{run_id}` returns its contribution breakdown;
+`…/reproduce` recomputes it from stored inputs and reports whether it
+matches. Investor evaluations store the score snapshot they were made
+against.
+
+## Export training data
+
+`GET /api/intel/training-export?format=csv` (workspace-scoped): one row per
+evaluation with first (independent) and current verdicts and ratings, blind
+flag, mandate and rubric versions, the score snapshot at first rating, all
+outcome labels, and whether the entity came from an exploration queue.
+Unrated entities are excluded (no rating ≠ negative).

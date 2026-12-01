@@ -1,0 +1,219 @@
+"""Job handlers and the scheduler tick that chain the layers together.
+
+    discovery ─► deep_crawl ─► enrich_person ─► detect_and_score ─► mandate evaluation
+                      └──────────────────────────────►┘
+
+Each handler does one layer's work and enqueues the next step with an
+idempotency key, so a retried job never double-enqueues downstream work.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from . import discovery, enrichment, entities, jobs, maintenance, mandates, rdap, scoring, settings, signals, website
+from .util import utc_now
+
+
+def _hour_key() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%d%H")
+
+
+# ----------------------------------------------------------------- handlers
+
+@jobs.register("run_provider")
+def handle_run_provider(conn, payload: dict, job: dict) -> dict:
+    result = discovery.run_provider(conn, payload["provider"], limit=int(payload.get("limit", 500)))
+    conn.commit()
+    # New/updated companies are picked up by the dirty sweep, which is cheap
+    # and avoids threading entity ids through the provider interface.
+    jobs.enqueue(conn, "score_calculation", "sweep_dirty", {"limit": 500},
+                 idempotency_key=f"sweep:{_hour_key()}:{payload['provider']}", priority=150)
+    return result
+
+
+@jobs.register("deep_crawl")
+def handle_deep_crawl(conn, payload: dict, job: dict) -> dict:
+    result = website.deep_crawl_company(conn, payload["company_id"], reason=payload.get("reason", "threshold"),
+                                        priority=float(payload.get("priority", 0)))
+    conn.commit()
+    config = settings.get(conn, "enrichment")
+    roles = set(config["auto_enqueue_roles"])
+    queued = 0
+    for person_id in result.get("person_ids", []):
+        rel = conn.execute("SELECT relationship_type FROM company_people WHERE company_id=? AND person_id=?",
+                           (payload["company_id"], person_id)).fetchone()
+        if config["auto_enqueue_founders"] and rel and rel["relationship_type"] in roles:
+            state = enrichment.request_enrichment(conn, person_id, reason=f"deep_crawl:{result.get('crawl_id')}")
+            queued += int(state.get("state") == "queued")
+        enqueue_detect(conn, "person", person_id)
+    enqueue_detect(conn, "company", payload["company_id"])
+    return {**result, "enrichment_queued": queued}
+
+
+@jobs.register("enrich_person")
+def handle_enrich_person(conn, payload: dict, job: dict) -> dict:
+    result = enrichment.run_enrichment(conn, payload["person_id"], job_id=job["job_id"])
+    if result.get("retry_after_seconds"):
+        return result
+    if result.get("state") in enrichment.TERMINAL_OK or result.get("state") == "unchanged":
+        enqueue_detect(conn, "person", payload["person_id"])
+    return result
+
+
+@jobs.register("detect_and_score")
+def handle_detect_and_score(conn, payload: dict, job: dict) -> dict:
+    return detect_and_score(conn, payload["entity_type"], payload["entity_id"], trigger=payload.get("trigger", "incremental"))
+
+
+@jobs.register("score_batch")
+def handle_score_batch(conn, payload: dict, job: dict) -> dict:
+    done = 0
+    for entity_id in payload.get("ids", []):
+        detect_and_score(conn, payload["entity_type"], entity_id, trigger=f"bulk:{payload.get('reason', '')}",
+                         cascade=False)
+        done += 1
+    return {"scored": done}
+
+
+@jobs.register("evaluate_mandate")
+def handle_evaluate_mandate(conn, payload: dict, job: dict) -> dict:
+    return mandates.evaluate_and_store(conn, payload["workspace_id"], payload["mandate_id"],
+                                       payload.get("company_ids"))
+
+
+@jobs.register("schedule_deep_crawls")
+def handle_schedule_deep_crawls(conn, payload: dict, job: dict) -> dict:
+    candidates = website.select_crawl_candidates(conn, limit=int(payload.get("limit", 25)))
+    for item in candidates:
+        # The website_crawls row is written by the crawl itself when it runs.
+        jobs.enqueue(conn, "deep_crawl", "deep_crawl",
+                     {"company_id": item["company_id"], "reason": item["reason"], "priority": item["priority"]},
+                     idempotency_key=f"crawl:{item['company_id']}:{utc_now()[:10]}",
+                     priority=50 if item["reason"] == "threshold" else 120)
+    return {"queued": len(candidates), "exploration": sum(1 for c in candidates if c["reason"] == "exploration")}
+
+
+@jobs.register("refresh_enrichment")
+def handle_refresh_enrichment(conn, payload: dict, job: dict) -> dict:
+    stale = enrichment.mark_stale(conn)
+    due = enrichment.due_for_refresh(conn, limit=int(payload.get("limit", 100)))
+    for person_id in due:
+        enrichment.request_enrichment(conn, person_id, reason="scheduled_refresh", force=True)
+    return {"stale_marked": stale, "refresh_requested": len(due)}
+
+
+@jobs.register("sweep_dirty")
+def handle_sweep_dirty(conn, payload: dict, job: dict) -> dict:
+    return sweep_dirty(conn, limit=int(payload.get("limit", 500)))
+
+
+@jobs.register("freshness_rescore")
+def handle_freshness_rescore(conn, payload: dict, job: dict) -> dict:
+    """Temperature decays with time even when nothing new is observed."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=int(payload.get("older_than_days", 7)))).isoformat()
+    done = 0
+    for table, pk, etype in (("people", "person_id", "person"), ("companies", "company_id", "company")):
+        for row in conn.execute(
+            f"SELECT {pk} AS id FROM {table} WHERE status='active' AND temperature_score>0 AND scored_at<>'' AND scored_at<? LIMIT ?",
+            (cutoff, int(payload.get("limit", 500)))).fetchall():
+            scoring.score_entity(conn, etype, row["id"], trigger="freshness")
+            done += 1
+    return {"rescored": done}
+
+
+@jobs.register("rdap_lookup")
+def handle_rdap_lookup(conn, payload: dict, job: dict) -> dict:
+    result = rdap.run_batch(conn, limit=int(payload.get("limit", 40)))
+    # Registration dates feed company temperature; rescore what changed.
+    if result.get("registered") or result.get("from_zone_cache"):
+        jobs.enqueue(conn, "score_calculation", "sweep_dirty", {"limit": 500}, coalesce_key="sweep_dirty")
+    return result
+
+
+@jobs.register("maintenance")
+def handle_maintenance(conn, payload: dict, job: dict) -> dict:
+    return {"pruned": maintenance.prune(conn)}
+
+
+# --------------------------------------------------------------- operations
+
+def enqueue_detect(conn, entity_type: str, entity_id: str, *, trigger: str = "incremental") -> str:
+    # Coalesced, not idempotent: a change that arrives after the previous
+    # detection started must still be detected.
+    return jobs.enqueue(conn, "signal_detection", "detect_and_score",
+                        {"entity_type": entity_type, "entity_id": entity_id, "trigger": trigger},
+                        coalesce_key=f"detect:{entity_type}:{entity_id}")
+
+
+def detect_and_score(conn, entity_type: str, entity_id: str, *, trigger: str = "incremental",
+                     cascade: bool = True) -> dict[str, Any]:
+    if entity_type == "person":
+        detected = signals.detect_person_signals(conn, entity_id)
+    else:
+        detected = signals.detect_company_signals(conn, entity_id)
+    scores = scoring.score_entity(conn, entity_type, entity_id, trigger=trigger)
+    evaluated = 0
+    if entity_type == "company":
+        evaluated = mandates.evaluate_company_all_mandates(conn, entity_id)
+    elif cascade:
+        # A founder's new score changes their companies' team strength.
+        for link in conn.execute("SELECT company_id FROM company_people WHERE person_id=?", (entity_id,)).fetchall():
+            signals.detect_company_signals(conn, link["company_id"])
+            scoring.score_entity(conn, "company", link["company_id"], trigger=f"team_change:{entity_id}")
+            evaluated += mandates.evaluate_company_all_mandates(conn, link["company_id"])
+    return {"signals": detected, "scores": {k: (v.get("score") if isinstance(v, dict) else v) for k, v in scores.items()},
+            "mandate_evaluations": evaluated}
+
+
+def sweep_dirty(conn, *, limit: int = 500) -> dict[str, Any]:
+    """Score entities that changed since they were last scored."""
+    done = 0
+    for table, pk, etype in (("companies", "company_id", "company"), ("people", "person_id", "person")):
+        rows = conn.execute(
+            f"SELECT {pk} AS id FROM {table} WHERE status='active' AND (scored_at='' OR updated_at>scored_at) "
+            f"ORDER BY updated_at LIMIT ?", (int(limit),)).fetchall()
+        for row in rows:
+            detect_and_score(conn, etype, row["id"], trigger="sweep", cascade=False)
+            done += 1
+    return {"scored": done}
+
+
+def tick(conn) -> dict[str, Any]:
+    """Enqueue periodic work. Idempotency keys make repeated ticks harmless."""
+    hour = _hour_key()
+    day = utc_now()[:10]
+    queued = []
+    for name in discovery.provider_names():
+        provider = discovery.get_provider(name)
+        ok, _ = provider.available()
+        if ok:
+            queued.append(jobs.enqueue(conn, "domain_discovery", "run_provider", {"provider": name, "limit": 500},
+                                       idempotency_key=f"provider:{name}:{hour}"))
+    queued.append(jobs.enqueue(conn, "deep_crawl", "schedule_deep_crawls", {"limit": 25},
+                               idempotency_key=f"schedule_crawls:{hour}"))
+    queued.append(jobs.enqueue(conn, "founder_enrichment", "refresh_enrichment", {"limit": 100},
+                               idempotency_key=f"refresh_enrichment:{day}"))
+    queued.append(jobs.enqueue(conn, "score_calculation", "sweep_dirty", {"limit": 500},
+                               idempotency_key=f"sweep:{hour}"))
+    queued.append(jobs.enqueue(conn, "score_calculation", "freshness_rescore", {"older_than_days": 7},
+                               idempotency_key=f"freshness:{day}"))
+    queued.append(jobs.enqueue(conn, "domain_verification", "rdap_lookup", {"limit": 40},
+                               idempotency_key=f"rdap:{hour}"))
+    queued.append(jobs.enqueue(conn, "maintenance", "maintenance", {}, idempotency_key=f"maintenance:{day}",
+                               priority=300))
+    conn.commit()
+    return {"enqueued": len(queued)}
+
+
+def add_and_process_company(conn, domain: str, *, actor: str, crawl: bool = True) -> dict[str, Any]:
+    """Convenience for manual adds: ingest, then enqueue a crawl."""
+    from .providers.manual import add_company
+
+    result = add_company(conn, domain=domain, actor=actor)
+    company_id = result.get("company_id") or entities.resolve_company(conn, domain=domain)
+    if crawl and company_id:
+        jobs.enqueue(conn, "deep_crawl", "deep_crawl", {"company_id": company_id, "reason": "manual"},
+                     idempotency_key=f"crawl:{company_id}:{utc_now()[:10]}", priority=10)
+    return {**result, "company_id": company_id}

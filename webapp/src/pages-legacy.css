@@ -1,0 +1,104 @@
+/*
+ * Pipeline and operations pages (legacy.jsx): only what theme.css does not
+ * cover. Every class is prefixed ops- so nothing collides with other pages.
+ * Colours come from theme variables; the accent is the workspace's own.
+ */
+
+/* ── Page rhythm ──────────────────────────────────────────────────────── */
+.ops-page > .panel, .ops-page > .grid-halves, .ops-page > .ops-deferred { margin-top: 24px; }
+.ops-page .grid-halves > .panel + .panel { margin-top: 0; }
+.ops-section { margin-bottom: 28px; }
+.ops-section-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 12px 20px; margin: 36px 0 14px; }
+.ops-section-head h2 { font-family: var(--serif); font-size: 24px; font-weight: 600; line-height: 1.2; }
+.ops-section-head p { margin: 4px 0 0; color: var(--muted); font-size: 14px; }
+.filterbar .tabs { margin-bottom: 0; }
+.ops-gap { margin-top: 12px; }
+.ops-gap .notice { margin-bottom: 0; }
+
+/* ── Worker state strip ───────────────────────────────────────────────── */
+.ops-strip { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 20px; margin-bottom: 20px; padding: 12px 16px 12px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
+.ops-strip-state { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; min-width: 0; }
+
+/* ── Tables and forms ─────────────────────────────────────────────────── */
+.ops-link { color: var(--brand); font-weight: 500; overflow-wrap: break-word; }
+.ops-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+td .ops-link { white-space: nowrap; }
+/* break-word, not anywhere: a column may not shrink below its longest word. */
+.ops-clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; overflow-wrap: break-word; }
+.ops-clamp.short { -webkit-line-clamp: 2; line-clamp: 2; }
+.ops-nowrap { white-space: nowrap; }
+.ops-dense th, .ops-dense td { padding-left: 10px; padding-right: 10px; }
+.ops-dense th:first-child, .ops-dense td:first-child { padding-left: 24px; }
+.ops-row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 168px; }
+.ops-bad-text { margin: 0; color: var(--red); }
+.ops-muted-icon { color: var(--faint); flex: none; }
+.ops-form { display: grid; gap: 18px; }
+.ops-form .notice { margin-bottom: 0; }
+.ops-checks { display: flex; flex-wrap: wrap; gap: 10px 20px; }
+.ops-inline { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.ops-inline > .field { flex: 1; }
+.ops-inline-label { display: inline-flex; align-items: center; gap: 8px; color: var(--ink-2); font-size: 13px; font-weight: 600; }
+.ops-num { width: 92px; }
+.ops-range { flex: 1; min-width: 140px; accent-color: var(--brand); }
+.ops-result { display: grid; gap: 6px; margin-top: 16px; padding: 14px 16px; border: 1px solid var(--line-soft); border-radius: 12px; background: var(--paper); }
+.ops-result .secondary-text { margin-top: 0; }
+
+/* LLM review rationale, on hover or keyboard focus. */
+.ops-tip-anchor { position: relative; display: inline-flex; cursor: help; border-radius: 6px; }
+.ops-tip { position: absolute; left: 0; top: calc(100% + 8px); z-index: 20; width: 300px; max-width: 75vw; padding: 10px 12px; border-radius: 10px; background: var(--ink); color: white; font-family: var(--sans); font-size: 12px; font-weight: 500; line-height: 1.45; white-space: normal; text-transform: none; letter-spacing: 0; box-shadow: var(--shadow-hover); opacity: 0; pointer-events: none; transition: opacity .14s; }
+.ops-tip-anchor:hover .ops-tip, .ops-tip-anchor:focus .ops-tip { opacity: 1; }
+
+/* ── Deal cards ───────────────────────────────────────────────────────── */
+.ops-deal { position: relative; display: flex; flex-direction: column; gap: 12px; min-width: 0; padding: 22px 24px 18px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); transition: box-shadow .18s; }
+.ops-deal:hover, .ops-deal:focus-within { z-index: 2; box-shadow: var(--shadow-hover); }
+.ops-deal-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.ops-deal-name { font-family: var(--serif); font-size: 22px; font-weight: 600; line-height: 1.2; color: var(--ink); overflow-wrap: anywhere; }
+.ops-deal-desc { margin: 0; color: var(--ink-2); font-size: 13.5px; line-height: 1.55; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; }
+.ops-deal-check { display: flex; justify-content: space-between; align-items: center; gap: 10px; color: var(--muted); font-size: 12.5px; }
+.ops-deal-check .link-button { font-size: 12.5px; }
+.ops-deal-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: auto; padding-top: 14px; border-top: 1px solid var(--line-soft); }
+.ops-flag { border-color: var(--ok-line); background: var(--ok-tint); color: var(--ok); }
+a.ops-flag:hover { border-color: var(--ok); }
+.ops-evidence { display: grid; gap: 4px; margin: 0; padding-left: 18px; color: var(--ink-2); font-size: 13px; }
+
+/* ── Fast review ──────────────────────────────────────────────────────── */
+.ops-review { display: grid; grid-template-columns: minmax(0, 1fr) 320px; }
+.ops-review-main { display: grid; gap: 12px; align-content: start; min-width: 0; padding: 22px 24px; }
+.ops-review-side { display: grid; gap: 14px; align-content: start; padding: 22px 24px; border-left: 1px solid var(--line-soft); background: var(--paper); }
+.ops-review-buttons { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.ops-review-buttons .button { padding-left: 10px; padding-right: 10px; }
+.ops-review-browse { display: flex; justify-content: space-between; }
+.ops-page kbd { display: inline-grid; place-items: center; min-width: 19px; height: 19px; padding: 0 4px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 5px; background: var(--panel); color: var(--ink-2); font: 600 10.5px/1 var(--mono); }
+.ops-page .button.primary kbd { border-color: rgba(255, 255, 255, .45); background: transparent; color: inherit; }
+.ops-shortcuts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+
+/* ── Funnel ───────────────────────────────────────────────────────────── */
+.ops-stage-bar { display: flex; gap: 2px; height: 12px; margin-top: 4px; }
+.ops-stage-bar span { min-width: 2px; border-radius: 4px; }
+.ops-continued { background: var(--violet); }
+.ops-removed { background: var(--red); }
+.ops-legend { display: flex; flex-wrap: wrap; gap: 18px; margin: 4px 0 0; color: var(--muted); font-size: 12.5px; }
+.ops-legend i { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border-radius: 3px; vertical-align: -1px; }
+.ops-latency { display: inline-block; margin-left: 8px; padding: 1px 7px; border-radius: 999px; background: var(--line-soft); color: var(--ink-2); font-size: 11px; font-weight: 600; white-space: nowrap; }
+.ops-latency.quiet { background: transparent; color: var(--muted); font-weight: 500; }
+.ops-reasons summary { margin-top: 6px; color: var(--muted); font-size: 12.5px; cursor: pointer; }
+.ops-reasons ul { display: grid; gap: 2px; margin: 6px 0 0; padding: 0 0 0 12px; list-style: none; border-left: 2px solid var(--line); }
+.ops-reasons li { display: flex; justify-content: space-between; gap: 16px; font-size: 12.5px; }
+.ops-throughput .ops-verdict { margin: 10px 0 12px; font-family: var(--serif); font-size: 20px; font-weight: 600; line-height: 1.2; }
+.ops-throughput.ok .ops-verdict { color: var(--ok); }
+.ops-throughput.behind .ops-verdict { color: var(--warn); }
+.ops-throughput.stalled .ops-verdict { color: var(--red); }
+
+/* ── Talent activity bars ─────────────────────────────────────────────── */
+.ops-activity { display: flex; align-items: flex-end; gap: 10px; height: 150px; border-bottom: 1px solid var(--line); }
+.ops-activity > div { display: flex; flex: 1; flex-direction: column; justify-content: flex-end; align-items: center; gap: 4px; height: 100%; }
+.ops-activity span { display: block; width: 100%; max-width: 32px; min-height: 4px; border-radius: 4px 4px 0 0; background: var(--brand); }
+.ops-activity small { color: var(--muted); font-size: 11px; }
+
+.ops-spin { animation: ops-spin 1s linear infinite; }
+@keyframes ops-spin { to { transform: rotate(360deg); } }
+
+@media (max-width: 860px) {
+  .ops-review { grid-template-columns: 1fr; }
+  .ops-review-side { border-left: 0; border-top: 1px solid var(--line-soft); }
+}

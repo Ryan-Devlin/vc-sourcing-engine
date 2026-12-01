@@ -13,7 +13,8 @@ from fastapi.testclient import TestClient
 import web_api
 
 client = TestClient(web_api.app)
-JSX = Path("webapp/src/main.jsx").read_text(encoding="utf-8")
+# Pipeline pages live in legacy.jsx since the UI shell was split out of main.jsx.
+JSX = Path("webapp/src/legacy.jsx").read_text(encoding="utf-8")
 DOMAIN_JS = Path("webapp/src/domain.js").read_text(encoding="utf-8")
 
 
@@ -24,9 +25,14 @@ def test_one_shared_column_definition():
 
 
 def test_the_column_is_on_every_record_listing_table():
-    # companyCols (classifications + both corpus pages), both training
-    # baskets, and Form D.
-    assert JSX.count("ADDED_COLUMN,") >= 4
+    # companyCols (classifications + both corpus pages), the shared basket
+    # columns (both training baskets), and Form D.
+    company_cols = JSX.split("const companyCols = [", 1)[1].split("\n];", 1)[0]
+    basket_cols = JSX.split("const basketCols = [", 1)[1].split("\n];", 1)[0]
+    form_d = JSX.split("function FormDPage()", 1)[1].split("\nfunction ", 1)[0]
+    for block in (company_cols, basket_cols, form_d):
+        assert "ADDED_COLUMN," in block
+    assert JSX.count("columns={basketCols}") >= 2, "both training baskets use the shared columns"
 
 
 def test_updated_at_is_the_last_resort_not_the_first():

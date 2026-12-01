@@ -60,13 +60,12 @@ jobs:
       - name: Compile check
         run: |
           python -m py_compile \
-            main.py dashboard.py pages/ai_search.py pages/zone_universe.py \
-            pages/system_health.py continuous_pipeline.py filter.py collector.py \
+            web_api.py continuous_pipeline.py filter.py collector.py \
             common.py claude_classifier.py diligence_logic.py \
             classification_store.py manual_truth_backup.py model_evaluation.py \
             runtime_control.py worker_supervisor.py health_monitor.py \
             training_data.py db_backend.py training_truth.py rejection_cleanup.py \
-            reclassify_corpus.py object_storage.py tests/test_page_smoke.py \
+            reclassify_corpus.py object_storage.py \
             backup_database.py tests/test_backup_database.py \
             tests/test_continuous_pipeline_postgres.py \
             ai-domain-search-engine/tests/test_ai_search_html_archive_object_storage.py \
@@ -80,7 +79,6 @@ jobs:
             zone-universe/src/zone_universe/search.py \
             zone-universe/src/zone_universe/crawler.py \
             zone-universe/tests/test_zone_universe_search_postgres.py \
-            pages/zone_universe.py \
             ai-domain-search-engine/src/ai_search/crawler.py \
             ai-domain-search-engine/src/ai_search/worker.py \
             ai-domain-search-engine/src/ai_search/maintenance.py \
@@ -88,6 +86,7 @@ jobs:
             ai-domain-search-engine/tests/test_screenable_domains_postgres.py \
             migrate_pipeline_to_postgres.py migrate_ai_search_to_postgres.py \
             migrate_zone_universe_to_postgres.py
+          python -m compileall -q intel
 
       - name: Run tests
         env:

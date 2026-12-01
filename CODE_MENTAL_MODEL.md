@@ -81,9 +81,9 @@ stage, ownership, maturity, and enterprise fit.
 
 Hourly, daily, and batch limits live in `data/run_config.json`.
 
-### `dashboard.py` — projection and human controls
+### `web_api.py` + `webapp/` — projection and human controls
 
-Streamlit loads saved screening and Claude CSVs, recalculates the current
+The FastAPI service and React app (the Streamlit dashboard was removed) load saved screening and Claude results, recalculate the current
 visible presentation, and renders ten tabs. It also owns:
 
 - start/stop controls;
@@ -169,7 +169,7 @@ ledger determines whether a row is trusted for default training.
 - Change thesis vocabulary and scoring weights in `filter.py`.
 - Change queue/concurrency/retry policy in `continuous_pipeline.py`.
 - Change paid diligence gates and prompt in `claude_classifier.py`.
-- Change display and review workflow in `dashboard.py`.
+- Change display and review workflow in `web_api.py` and `webapp/src/`.
 - Change trusted export format and split policy in `training_data.py`.
 - Add persistence invariants to `common.py`.
 

@@ -807,13 +807,16 @@ def test_only_human_sources_count_as_an_existing_decision():
     assert "manual_override,manual_override_target " not in fn
 
 
-def test_track_button_style_is_overridable():
+def test_track_button_fits_both_cards_and_table_cells():
+    """The card style used to be absolutely positioned, which pushed the
+    button out of table cells; the override existed only to avoid that. The
+    button is now in-flow in both places, so it needs no per-context style."""
     from pathlib import Path
 
-    source = Path("webapp/src/main.jsx").read_text(encoding="utf-8")
+    source = Path("webapp/src/legacy.jsx").read_text(encoding="utf-8")
     fn = source.split("function TrackButton(", 1)[1].split("\nfunction ", 1)[0]
-    assert 'className = "card-track"' in fn, "card usage must keep its default"
-    assert "className={className}" in fn
+    assert "position" not in fn and "card-track" not in source
+    assert source.count("<TrackButton") >= 3  # cards and both tables
 
 
 def test_transient_queue_read_does_not_publish_zeros(monkeypatch):
@@ -884,7 +887,7 @@ def test_transient_queue_read_does_not_publish_zeros(monkeypatch):
 def test_funnel_tiles_show_a_placeholder_before_data_arrives():
     from pathlib import Path
 
-    source = Path("webapp/src/main.jsx").read_text(encoding="utf-8")
+    source = Path("webapp/src/legacy.jsx").read_text(encoding="utf-8")
     page = source.split("function CertStreamPage()", 1)[1].split("\nfunction ", 1)[0]
     assert "const metric = (value) =>" in page
     # Every tile must go through it, not raw fmt(), so "no data yet" cannot

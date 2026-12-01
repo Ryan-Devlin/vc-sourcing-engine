@@ -441,16 +441,6 @@ class ClaudePipelineIsFixedNotEditableTests(unittest.TestCase):
         self.assertNotIn('config.get("claude_', body)
         self.assertNotIn('config.get("auto_claude"', body)
 
-    def test_dashboard_has_no_editable_claude_controls(self):
-        dashboard = Path("dashboard.py").read_text(encoding="utf-8")
-        self.assertNotIn("Claude minimum score", dashboard)
-        self.assertNotIn("claude_minimum_score", dashboard)
-        self.assertNotIn("claude_hourly_limit", dashboard)
-        self.assertNotIn("claude_daily_limit", dashboard)
-        self.assertNotIn("claude_batch_max", dashboard)
-        self.assertIn("Fixed, not user-editable", dashboard)
-
-
 if __name__ == "__main__":
     unittest.main()
 

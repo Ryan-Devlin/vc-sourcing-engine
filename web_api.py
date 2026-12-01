@@ -154,6 +154,11 @@ from founder_signals import (
     update_candidate as update_founder_candidate,
     update_settings as update_founder_settings,
 )
+from intel.api import (
+    background_loop as intel_background_loop,
+    router as intel_router,
+    set_admin_checker as set_intel_admin_checker,
+)
 
 
 async def _founder_signals_scheduler():
@@ -233,6 +238,8 @@ async def lifespan(_app: FastAPI):
         asyncio.create_task(_form_d_worker()),
         asyncio.create_task(_founder_signals_scheduler()),
         asyncio.create_task(_pipeline_window_scheduler()),
+        # Venture intelligence worker: a no-op unless INTEL_WORKER_IN_WEB=true.
+        asyncio.create_task(intel_background_loop(automation_enabled)),
     ]
     try:
         yield
@@ -421,6 +428,13 @@ def _is_admin(request: Request) -> bool:
 def _require_admin(request: Request) -> None:
     if not _is_admin(request):
         raise HTTPException(401, "Admin login required")
+
+
+# Venture intelligence API (/api/intel). Registered here, ahead of the SPA
+# catch-all at the bottom of this module. The existing admin session maps to
+# the default workspace's owner; see intel/api.py.
+set_intel_admin_checker(_is_admin)
+app.include_router(intel_router)
 
 
 def _basket_payload(path: Path) -> list[dict]:
@@ -2624,7 +2638,7 @@ async def import_founder_candidates(file: UploadFile = File(...)):
 def export_founder_candidates():
     rows = list_founder_candidates(limit=10000)["rows"]
     output = io.StringIO()
-    columns = ["full_name", "current_employer", "current_title", "school", "research_laboratory", "geographic_location", "github_username", "talent_score", "founder_transition_score", "glasswing_fit_score", "overall_priority_score", "identity_confidence", "monitoring_status", "analyst_status", "source_url", "updated_at"]
+    columns = ["full_name", "current_employer", "current_title", "school", "research_laboratory", "geographic_location", "github_username", "talent_score", "founder_transition_score", "legacy_thesis_fit_score", "overall_priority_score", "identity_confidence", "monitoring_status", "analyst_status", "source_url", "updated_at"]
     writer = csv.DictWriter(output, fieldnames=columns); writer.writeheader()
     for row in rows: writer.writerow({key: row.get(key, "") for key in columns})
     return StreamingResponse(iter([output.getvalue()]), media_type="text/csv", headers={"Content-Disposition": "attachment; filename=founder-signals.csv"})

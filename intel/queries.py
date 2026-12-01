@@ -1,0 +1,411 @@
+"""Read models: rankings with a nested filter language, timelines, graph.
+
+Filters are JSON trees compiled to parameterised SQL against a fixed field
+whitelist, so user input never becomes SQL text::
+
+    {"op": "and", "conditions": [
+        {"field": "quality_score", "cmp": "gte", "value": 60},
+        {"op": "or", "conditions": [
+            {"field": "signal", "cmp": "eq", "value": "founded_company"},
+            {"field": "employer", "cmp": "contains", "value": "DeepMind"}]},
+        {"op": "not", "conditions": [{"field": "verdict", "cmp": "eq", "value": "not_investable"}]}]}
+
+Workspace-scoped fields (verdict, evaluated, thesis_fit, eligibility,
+collection) always join through the caller's ``workspace_id``.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from . import entities, signals
+from .util import loads
+
+MAX_PAGE = 200
+
+# field -> (kind, sql-builder). Builders return (sql, params).
+def _like(value: Any) -> str:
+    text = str(value or "").replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%")
+    return f"%{text.lower()}%"
+
+
+def _cmp_sql(column: str, cmp: str, value: Any) -> tuple[str, list[Any]]:
+    ops = {"eq": "=", "neq": "<>", "gte": ">=", "lte": "<=", "gt": ">", "lt": "<"}
+    if cmp in ops:
+        return f"{column} {ops[cmp]} ?", [value]
+    if cmp == "contains":
+        return f"LOWER({column}) LIKE ? ESCAPE '\\'", [_like(value)]
+    if cmp == "in":
+        values = list(value or [])
+        if not values:
+            return "1=0", []
+        return f"{column} IN ({','.join('?' for _ in values)})", values
+    if cmp == "exists":
+        return f"({column} IS NOT NULL AND {column}<>'')", []
+    if cmp == "missing":
+        return f"({column} IS NULL OR {column}='')", []
+    raise ValueError(f"Unsupported comparison {cmp}")
+
+
+COMPANY_COLUMNS = {
+    "name": "c.name", "domain": "c.primary_domain", "quality_score": "c.quality_score",
+    "temperature_score": "c.temperature_score", "data_confidence": "c.data_confidence", "team_score": "c.team_score",
+    "hq_country": "c.hq_country", "funding_stage": "c.funding_stage", "product_maturity": "c.product_maturity",
+    "business_model": "c.business_model", "first_observed_at": "c.first_observed_at", "created_at": "c.created_at",
+    "last_enriched_at": "c.last_enriched_at", "quality_state": "c.quality_state", "sector": "c.sectors_json",
+    "data_completeness": "c.data_completeness",
+}
+PERSON_COLUMNS = {
+    "name": "p.full_name", "quality_score": "p.quality_score", "temperature_score": "p.temperature_score",
+    "data_confidence": "p.data_confidence", "location": "p.location", "headline": "p.headline",
+    "created_at": "p.created_at", "first_observed_at": "p.first_observed_at", "quality_state": "p.quality_state",
+    "data_completeness": "p.data_completeness", "linkedin_url": "p.linkedin_url",
+}
+
+
+def _leaf(entity_type: str, node: dict[str, Any], ctx: dict[str, Any]) -> tuple[str, list[Any]]:
+    field, cmp, value = node.get("field"), node.get("cmp", "eq"), node.get("value")
+    alias, pk = ("c", "company_id") if entity_type == "company" else ("p", "person_id")
+    columns = COMPANY_COLUMNS if entity_type == "company" else PERSON_COLUMNS
+    ws = ctx.get("workspace_id", "")
+    if field in columns:
+        return _cmp_sql(columns[field], cmp, value)
+    if field == "text":
+        cols = ("c.name", "c.primary_domain", "c.description") if entity_type == "company" else ("p.full_name", "p.headline", "p.biography")
+        like = _like(value)
+        return "(" + " OR ".join(f"LOWER({c}) LIKE ? ESCAPE '\\'" for c in cols) + ")", [like] * len(cols)
+    if field == "signal":
+        return (f"EXISTS (SELECT 1 FROM signals s WHERE s.entity_type=? AND s.entity_id={alias}.{pk} AND s.active=1 "
+                f"AND s.signal_type=?)", [entity_type, value])
+    if field == "signal_since":
+        return (f"EXISTS (SELECT 1 FROM signals s WHERE s.entity_type=? AND s.entity_id={alias}.{pk} AND s.active=1 "
+                f"AND s.event_at>=?)", [entity_type, value])
+    if field == "discovery_source":
+        if entity_type == "company":
+            return ("EXISTS (SELECT 1 FROM discovery_observations o WHERE o.entity_type='company' AND "
+                    "o.entity_id=c.company_id AND o.provider=?)", [value])
+        return ("EXISTS (SELECT 1 FROM person_identifiers i WHERE i.person_id=p.person_id AND i.source=?)", [value])
+    if field == "verdict":
+        return (f"EXISTS (SELECT 1 FROM investor_evaluations e WHERE e.workspace_id=? AND e.entity_type=? AND "
+                f"e.entity_id={alias}.{pk} AND e.verdict=?)", [ws, entity_type, value])
+    if field == "evaluated":
+        sql = (f"EXISTS (SELECT 1 FROM investor_evaluations e WHERE e.workspace_id=? AND e.entity_type=? AND "
+               f"e.entity_id={alias}.{pk})")
+        return (sql if value in (True, "true", 1, "1") else f"NOT {sql}"), [ws, entity_type]
+    if field == "collection":
+        return (f"EXISTS (SELECT 1 FROM collection_items ci JOIN collections cl ON cl.collection_id=ci.collection_id "
+                f"WHERE cl.workspace_id=? AND ci.collection_id=? AND ci.entity_type=? AND ci.entity_id={alias}.{pk})",
+                [ws, value, entity_type])
+    if entity_type == "company" and field in {"thesis_fit", "eligibility", "composite"}:
+        mandate_id = ctx.get("mandate_id")
+        if not mandate_id:
+            return "1=1", []
+        column = {"thesis_fit": "me.thesis_fit", "eligibility": "me.eligibility", "composite": "me.composite"}[field]
+        inner, params = _cmp_sql(column, cmp, value)
+        return (f"EXISTS (SELECT 1 FROM mandate_evaluations me WHERE me.workspace_id=? AND me.mandate_id=? AND "
+                f"me.entity_type='company' AND me.entity_id=c.company_id AND me.is_latest=1 AND {inner})",
+                [ws, mandate_id, *params])
+    if entity_type == "company" and field == "funding_status":
+        sql = "EXISTS (SELECT 1 FROM funding_events f WHERE f.company_id=c.company_id)"
+        return (sql if value == "funded" else f"NOT {sql}"), []
+    if entity_type == "person":
+        if field == "institution":
+            return ("EXISTS (SELECT 1 FROM education_history ed WHERE ed.person_id=p.person_id AND "
+                    "LOWER(ed.institution) LIKE ? ESCAPE '\\')", [_like(value)])
+        if field == "employer":
+            return ("EXISTS (SELECT 1 FROM employment_history em WHERE em.person_id=p.person_id AND "
+                    "LOWER(em.organization) LIKE ? ESCAPE '\\')", [_like(value)])
+        if field == "enrichment_status":
+            return "EXISTS (SELECT 1 FROM person_enrichment pe WHERE pe.person_id=p.person_id AND pe.state=?)", [value]
+        if field == "has_company":
+            sql = "EXISTS (SELECT 1 FROM company_people cp WHERE cp.person_id=p.person_id)"
+            return (sql if value in (True, "true", 1, "1") else f"NOT {sql}"), []
+        if field == "company":
+            return ("EXISTS (SELECT 1 FROM company_people cp JOIN companies cc ON cc.company_id=cp.company_id WHERE "
+                    "cp.person_id=p.person_id AND (LOWER(cc.name) LIKE ? ESCAPE '\\' OR LOWER(cc.primary_domain) LIKE ? ESCAPE '\\'))",
+                    [_like(value), _like(value)])
+        if field == "role":
+            return "EXISTS (SELECT 1 FROM company_people cp WHERE cp.person_id=p.person_id AND cp.relationship_type=?)", [value]
+    raise ValueError(f"Unknown filter field {field!r} for {entity_type}")
+
+
+def compile_filter(entity_type: str, node: dict[str, Any] | None, ctx: dict[str, Any], depth: int = 0) -> tuple[str, list[Any]]:
+    if not node:
+        return "1=1", []
+    if depth > 6:
+        raise ValueError("Filter nested too deeply")
+    op = node.get("op")
+    if op in {"and", "or"}:
+        parts = [compile_filter(entity_type, child, ctx, depth + 1) for child in node.get("conditions", [])]
+        if not parts:
+            return "1=1", []
+        joiner = " AND " if op == "and" else " OR "
+        return "(" + joiner.join(p[0] for p in parts) + ")", [x for p in parts for x in p[1]]
+    if op == "not":
+        inner = compile_filter(entity_type, {"op": "and", "conditions": node.get("conditions", [])}, ctx, depth + 1)
+        return f"NOT {inner[0]}", inner[1]
+    return _leaf(entity_type, node, ctx)
+
+
+COMPANY_SORTS = {
+    "quality": "c.quality_score", "temperature": "c.temperature_score", "confidence": "c.data_confidence",
+    "team": "c.team_score", "discovered": "c.first_observed_at", "added": "c.created_at", "enriched": "c.last_enriched_at",
+    "name": "c.name", "stage": "c.funding_stage",
+}
+PERSON_SORTS = {
+    "quality": "p.quality_score", "temperature": "p.temperature_score", "confidence": "p.data_confidence",
+    "added": "p.created_at", "discovered": "p.first_observed_at", "name": "p.full_name",
+}
+
+
+def _order(column: str, direction: str) -> str:
+    direction = "ASC" if direction == "asc" else "DESC"
+    # NULLs (not scored) always last, in either direction.
+    return f"CASE WHEN {column} IS NULL THEN 1 ELSE 0 END, {column} {direction}"
+
+
+def rank_companies(conn, *, workspace_id: str, filters: dict | None = None, sort: str = "quality",
+                   direction: str = "desc", mandate_id: str = "", limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    ctx = {"workspace_id": workspace_id, "mandate_id": mandate_id}
+    where, params = compile_filter("company", filters, ctx)
+    limit = max(1, min(MAX_PAGE, int(limit)))
+    join = ""
+    join_params: list[Any] = []
+    select_extra = ", NULL AS thesis_fit, NULL AS eligibility, NULL AS composite"
+    if mandate_id:
+        join = ("LEFT JOIN mandate_evaluations me ON me.entity_type='company' AND me.entity_id=c.company_id AND "
+                "me.mandate_id=? AND me.workspace_id=? AND me.is_latest=1")
+        join_params = [mandate_id, workspace_id]
+        select_extra = ", me.thesis_fit, me.eligibility, me.composite"
+    if sort in {"thesis_fit", "composite"} and mandate_id:
+        order_col = f"me.{sort}"
+    else:
+        order_col = COMPANY_SORTS.get(sort, "c.quality_score")
+    total = conn.execute(f"SELECT count(*) AS n FROM companies c {join} WHERE c.status='active' AND {where}",
+                         (*join_params, *params)).fetchone()["n"]
+    rows = conn.execute(
+        f"SELECT c.company_id, c.name, c.primary_domain, SUBSTR(c.description, 1, 280) AS description, c.hq_city, "
+        f"c.quality_score, c.quality_state, c.temperature_score, "
+        f"c.temperature_state, c.team_score, c.data_confidence, c.sector, c.sectors_json, c.hq_country, c.funding_stage, "
+        f"c.product_maturity, c.first_observed_at, c.last_enriched_at, c.created_at{select_extra} FROM companies c {join} "
+        f"WHERE c.status='active' AND {where} ORDER BY {_order(order_col, direction)}, c.company_id LIMIT ? OFFSET ?",
+        (*join_params, *params, limit, int(offset))).fetchall()
+    items = []
+    for row in rows:
+        item = dict(row)
+        item["sectors"] = loads(item.pop("sectors_json"), [])
+        item["discovery_sources"] = [r["provider"] for r in conn.execute(
+            "SELECT DISTINCT provider FROM discovery_observations WHERE entity_type='company' AND entity_id=?",
+            (item["company_id"],)).fetchall()]
+        evaluation = conn.execute(
+            "SELECT verdict FROM investor_evaluations WHERE workspace_id=? AND entity_type='company' AND entity_id=? "
+            "ORDER BY updated_at DESC LIMIT 1", (workspace_id, item["company_id"])).fetchone()
+        item["evaluation_status"] = evaluation["verdict"] if evaluation else ""
+        items.append(item)
+    return {"total": int(total), "limit": limit, "offset": int(offset), "rows": items}
+
+
+def rank_people(conn, *, workspace_id: str, filters: dict | None = None, sort: str = "quality", direction: str = "desc",
+                mandate_id: str = "", limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    ctx = {"workspace_id": workspace_id, "mandate_id": mandate_id}
+    where, params = compile_filter("person", filters, ctx)
+    limit = max(1, min(MAX_PAGE, int(limit)))
+    order = _order(PERSON_SORTS.get(sort, "p.quality_score"), direction)
+    if sort == "thesis_fit" and mandate_id:
+        order = ("CASE WHEN tf.fit IS NULL THEN 1 ELSE 0 END, tf.fit " + ("ASC" if direction == "asc" else "DESC"))
+    elif sort == "recent_activity":
+        order = "CASE WHEN la.latest IS NULL THEN 1 ELSE 0 END, la.latest DESC"
+    total = conn.execute(f"SELECT count(*) AS n FROM people p WHERE p.status='active' AND {where}", params).fetchone()["n"]
+    rows = conn.execute(
+        f"SELECT p.person_id, p.full_name, p.headline, p.location, p.linkedin_url, p.quality_score, p.quality_state, "
+        f"p.temperature_score, p.temperature_state, p.data_confidence, p.data_completeness, p.created_at, "
+        f"tf.fit AS thesis_fit, la.latest AS latest_signal_at FROM people p "
+        f"LEFT JOIN (SELECT cp.person_id, MAX(me.thesis_fit) AS fit FROM company_people cp JOIN mandate_evaluations me "
+        f"ON me.entity_type='company' AND me.entity_id=cp.company_id AND me.mandate_id=? AND me.workspace_id=? AND "
+        f"me.is_latest=1 GROUP BY cp.person_id) tf ON tf.person_id=p.person_id "
+        f"LEFT JOIN (SELECT entity_id, MAX(CASE WHEN event_at<>'' THEN event_at ELSE detected_at END) AS latest FROM signals "
+        f"WHERE entity_type='person' AND active=1 AND category='founder_temperature' GROUP BY entity_id) la ON la.entity_id=p.person_id "
+        f"WHERE p.status='active' AND {where} ORDER BY {order}, p.person_id LIMIT ? OFFSET ?",
+        (mandate_id, workspace_id, *params, limit, int(offset))).fetchall()
+    items = []
+    for row in rows:
+        item = dict(row)
+        company = conn.execute(
+            "SELECT c.company_id, c.name, c.primary_domain, cp.relationship_type, cp.title FROM company_people cp "
+            "JOIN companies c ON c.company_id=cp.company_id WHERE cp.person_id=? AND c.status='active' "
+            "ORDER BY cp.confidence DESC LIMIT 1", (item["person_id"],)).fetchone()
+        item["company"] = dict(company) if company else None
+        position = conn.execute(
+            "SELECT organization, title FROM employment_history WHERE person_id=? AND is_current=1 ORDER BY start_date DESC LIMIT 1",
+            (item["person_id"],)).fetchone()
+        item["current_position"] = dict(position) if position else None
+        top = conn.execute(
+            "SELECT signal_type, explanation, event_at, detected_at FROM signals WHERE entity_type='person' AND entity_id=? "
+            "AND active=1 AND scoring=1 ORDER BY CASE WHEN category='founder_temperature' THEN 0 ELSE 1 END, "
+            "CASE WHEN event_at<>'' THEN event_at ELSE detected_at END DESC LIMIT 1", (item["person_id"],)).fetchone()
+        item["top_signal"] = dict(top) if top else None
+        state = conn.execute("SELECT state FROM person_enrichment WHERE person_id=? ORDER BY updated_at DESC LIMIT 1",
+                             (item["person_id"],)).fetchone()
+        item["enrichment_state"] = state["state"] if state else "not_requested"
+        evaluation = conn.execute(
+            "SELECT verdict FROM investor_evaluations WHERE workspace_id=? AND entity_type='person' AND entity_id=? "
+            "ORDER BY updated_at DESC LIMIT 1", (workspace_id, item["person_id"])).fetchone()
+        item["evaluation_status"] = evaluation["verdict"] if evaluation else ""
+        source = conn.execute("SELECT source FROM person_identifiers WHERE person_id=? ORDER BY created_at LIMIT 1",
+                              (item["person_id"],)).fetchone()
+        item["discovery_source"] = source["source"] if source else ""
+        items.append(item)
+    return {"total": int(total), "limit": limit, "offset": int(offset), "rows": items}
+
+
+# ------------------------------------------------------------ entity detail
+
+def company_detail(conn, company_id: str) -> dict[str, Any]:
+    company = entities.get_company(conn, company_id)
+    if not company:
+        raise LookupError("Company not found")
+    company["domains"] = [dict(r) for r in conn.execute("SELECT * FROM domains WHERE company_id=?", (company_id,))]
+    company["identifiers"] = [dict(r) for r in conn.execute(
+        "SELECT scheme, value, source FROM company_identifiers WHERE company_id=?", (company_id,))]
+    company["team"] = entities.team_for_company(conn, company_id)
+    company["funding"] = [dict(r) for r in conn.execute(
+        "SELECT * FROM funding_events WHERE company_id=? ORDER BY announced_on DESC", (company_id,))]
+    company["observations"] = [{**dict(r), "payload": loads(r["payload_json"], {})} for r in conn.execute(
+        "SELECT observation_id, provider, external_id, event_type, event_at, discovered_at, original_url, confidence, "
+        "payload_json FROM discovery_observations WHERE entity_type='company' AND entity_id=? ORDER BY discovered_at",
+        (company_id,))]
+    for obs in company["observations"]:
+        obs.pop("payload_json", None)
+    company["crawls"] = [dict(r) for r in conn.execute(
+        "SELECT * FROM website_crawls WHERE company_id=? ORDER BY created_at DESC LIMIT 20", (company_id,))]
+    company["pages"] = [dict(r) for r in conn.execute(
+        "SELECT url, page_kind, title, description, fetched_at FROM website_snapshots WHERE company_id=? "
+        "ORDER BY fetched_at DESC LIMIT 30", (company_id,))]
+    company["signals"] = signals.list_signals(conn, "company", company_id)
+    return company
+
+
+def person_detail(conn, person_id: str) -> dict[str, Any]:
+    person = entities.get_person(conn, person_id)
+    if not person:
+        raise LookupError("Person not found")
+    person["employment"] = [dict(r) for r in conn.execute(
+        "SELECT * FROM employment_history WHERE person_id=? ORDER BY is_current DESC, start_date DESC", (person_id,))]
+    person["education"] = [dict(r) for r in conn.execute(
+        "SELECT * FROM education_history WHERE person_id=? ORDER BY end_year DESC", (person_id,))]
+    person["publications"] = [dict(r) for r in conn.execute("SELECT * FROM publications WHERE person_id=?", (person_id,))]
+    person["achievements"] = [dict(r) for r in conn.execute("SELECT * FROM achievements WHERE person_id=?", (person_id,))]
+    person["companies"] = entities.companies_for_person(conn, person_id)
+    person["enrichment"] = [dict(r) for r in conn.execute(
+        "SELECT * FROM person_enrichment WHERE person_id=?", (person_id,))]
+    person["extractions"] = [dict(r) for r in conn.execute(
+        "SELECT full_name, title, role, role_confidence, linkedin_url, linkedin_association, source_url, method, "
+        "evidence, extracted_at FROM person_extractions WHERE person_id=? ORDER BY extracted_at DESC LIMIT 20", (person_id,))]
+    person["career_events"] = [{**dict(r), "detail": loads(r["detail_json"], {})} for r in conn.execute(
+        "SELECT event_id, event_type, event_at, detected_at, detail_json FROM career_events WHERE person_id=? "
+        "ORDER BY detected_at DESC", (person_id,))]
+    for event in person["career_events"]:
+        event.pop("detail_json", None)
+    person["signals"] = signals.list_signals(conn, "person", person_id)
+    return person
+
+
+def timeline(conn, entity_type: str, entity_id: str, *, workspace_id: str = "") -> list[dict[str, Any]]:
+    """Unified chronology. ``event_at`` = when it happened (may be unknown);
+    ``observed_at`` = when this platform learned of it."""
+    items: list[dict[str, Any]] = []
+
+    def add(kind: str, label: str, event_at: str, observed_at: str, source: str, **extra: Any) -> None:
+        items.append({"kind": kind, "label": label, "event_at": event_at or "", "observed_at": observed_at or "",
+                      "source": source, **extra})
+
+    if entity_type == "person":
+        for row in conn.execute("SELECT * FROM career_events WHERE person_id=?", (entity_id,)):
+            detail = loads(row["detail_json"], {})
+            add("career", f"{row['event_type'].replace('_', ' ')}: {detail.get('organization') or detail.get('to') or detail.get('title', '')}",
+                row["event_at"], row["detected_at"], "enrichment")
+        for row in conn.execute("SELECT * FROM person_snapshots WHERE person_id=?", (entity_id,)):
+            add("enrichment", f"Profile snapshot ({row['provider']})", "", row["observed_at"], row["provider"])
+        company_ids = [r["company_id"] for r in conn.execute("SELECT company_id FROM company_people WHERE person_id=?", (entity_id,))]
+    else:
+        company_ids = [entity_id]
+        for row in conn.execute("SELECT * FROM website_crawls WHERE company_id=?", (entity_id,)):
+            add("website", f"Website crawl ({row['reason']}): {row['pages_fetched']} pages, {row['people_found']} people",
+                "", row["created_at"], "website_crawler")
+    for company_id in company_ids:
+        domain_rows = conn.execute("SELECT domain FROM domains WHERE company_id=?", (company_id,)).fetchall()
+        for d in domain_rows:
+            for row in conn.execute("SELECT * FROM domain_events WHERE domain=?", (d["domain"],)):
+                add("domain", f"{row['event_type'].replace('_', ' ')} · {row['domain']}", row["event_at"], row["observed_at"],
+                    row["source_provider"])
+        for row in conn.execute("SELECT * FROM funding_events WHERE company_id=?", (company_id,)):
+            add("funding", f"Funding: {row['round_type']} {row['amount_usd'] or ''}".strip(), row["announced_on"],
+                row["created_at"], row["source"])
+    for s in conn.execute("SELECT * FROM signals WHERE entity_type=? AND entity_id=?", (entity_type, entity_id)):
+        add("signal", s["explanation"] or s["signal_type"], s["event_at"], s["detected_at"], s["source"],
+            signal_type=s["signal_type"], active=bool(s["active"]))
+    if workspace_id:
+        for row in conn.execute(
+            "SELECT e.status, e.at, e.note FROM outreach_events e JOIN outreach_records o ON o.outreach_id=e.outreach_id "
+            "WHERE o.workspace_id=? AND o.entity_type=? AND o.entity_id=?", (workspace_id, entity_type, entity_id)):
+            add("investor", f"Outreach {row['status'].replace('_', ' ')}", row["at"], row["at"], "workspace")
+        for row in conn.execute(
+            "SELECT verdict, created_at FROM investor_evaluations WHERE workspace_id=? AND entity_type=? AND entity_id=?",
+            (workspace_id, entity_type, entity_id)):
+            add("investor", f"Evaluation: {row['verdict'].replace('_', ' ')}", row["created_at"], row["created_at"], "workspace")
+    items.sort(key=lambda i: (i["event_at"] or i["observed_at"]), reverse=True)
+    return items
+
+
+def graph(conn, entity_type: str, entity_id: str, *, depth: int = 1) -> dict[str, Any]:
+    """Relationship graph from the relational store (no graph DB needed)."""
+    nodes: dict[str, dict[str, Any]] = {}
+    edges: list[dict[str, Any]] = []
+
+    def node(key: str, kind: str, label: str, **extra: Any) -> str:
+        nodes.setdefault(key, {"id": key, "kind": kind, "label": label, **extra})
+        return key
+
+    def expand_person(pid: str, level: int) -> None:
+        person = conn.execute("SELECT full_name FROM people WHERE person_id=?", (pid,)).fetchone()
+        if not person:
+            return
+        me = node(f"person:{pid}", "person", person["full_name"], entity_id=pid)
+        for row in conn.execute("SELECT DISTINCT organization FROM employment_history WHERE person_id=?", (pid,)):
+            edges.append({"from": me, "to": node(f"org:{row['organization'].lower()}", "employer", row["organization"]),
+                          "type": "worked_at"})
+        for row in conn.execute("SELECT DISTINCT institution FROM education_history WHERE person_id=?", (pid,)):
+            edges.append({"from": me, "to": node(f"edu:{row['institution'].lower()}", "university", row["institution"]),
+                          "type": "studied_at"})
+        for row in conn.execute(
+            "SELECT cp.company_id, cp.relationship_type, c.name FROM company_people cp JOIN companies c ON "
+            "c.company_id=cp.company_id WHERE cp.person_id=?", (pid,)):
+            edges.append({"from": me, "to": node(f"company:{row['company_id']}", "company", row["name"], entity_id=row["company_id"]),
+                          "type": row["relationship_type"]})
+            if level < depth:
+                expand_company(row["company_id"], level + 1)
+
+    def expand_company(cid: str, level: int) -> None:
+        company = conn.execute("SELECT name FROM companies WHERE company_id=?", (cid,)).fetchone()
+        if not company:
+            return
+        me = node(f"company:{cid}", "company", company["name"], entity_id=cid)
+        for row in conn.execute(
+            "SELECT cp.person_id, cp.relationship_type, p.full_name FROM company_people cp JOIN people p ON "
+            "p.person_id=cp.person_id WHERE cp.company_id=?", (cid,)):
+            kind = "advisor" if row["relationship_type"] == "advisor" else "investor" if row["relationship_type"] == "investor" else "person"
+            target = node(f"person:{row['person_id']}", kind, row["full_name"], entity_id=row["person_id"])
+            edges.append({"from": target, "to": me, "type": row["relationship_type"]})
+            if level < depth and f"person:{row['person_id']}" != f"person:{entity_id}":
+                expand_person(row["person_id"], level + 1)
+        for row in conn.execute("SELECT investors_json FROM funding_events WHERE company_id=?", (cid,)):
+            for investor in loads(row["investors_json"], []):
+                edges.append({"from": node(f"investor:{str(investor).lower()}", "investor", str(investor)), "to": me,
+                              "type": "invested_in"})
+
+    if entity_type == "person":
+        expand_person(entity_id, 0)
+    else:
+        expand_company(entity_id, 0)
+    unique_edges = list({(e["from"], e["to"], e["type"]): e for e in edges}.values())
+    return {"nodes": list(nodes.values()), "edges": unique_edges}

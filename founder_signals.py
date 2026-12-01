@@ -531,6 +531,9 @@ def _candidate_dict(row: Any) -> dict[str, Any]:
     ):
         value[target] = _loads(value.pop(source, "[]"), [])
     value["confidence_level"] = "high" if value["identity_confidence"] >= 90 else "medium" if value["identity_confidence"] >= 70 else "low"
+    # Neutral name for the built-in (single-thesis) fit score. The column keeps
+    # its historical name; clients should read this alias.
+    value["legacy_thesis_fit_score"] = value.get("glasswing_fit_score")
     return value
 
 

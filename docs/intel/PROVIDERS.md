@@ -1,0 +1,176 @@
+# Discovery and enrichment providers
+
+## Discovery providers
+
+Interface ([`intel/discovery.py`](../../intel/discovery.py)):
+
+```python
+class DiscoveryProvider(Protocol):
+    name: str
+    description: str
+    required_env: tuple[str, ...]
+    def available(self) -> tuple[bool, str]: ...          # (ok, reason if not)
+    def fetch(self, watermark: str, limit: int) -> tuple[list[Observation], str]: ...
+    # optional: def bind(self, intel_conn): ...           # filter against known entities
+```
+
+`run_provider` records a `provider_runs` row, ingests the batch through
+`ingest_observation` (the only path from observation to entity), and
+advances `provider_state.watermark` only after the batch commits. Each
+`Observation` has a `dedupe_key` (`provider:external_id`), so re-reads are
+counted as duplicates rather than re-applied.
+
+| Provider | Source | State |
+|---|---|---|
+| `legacy_screening` | `classifications` (CertStream, .AI, .COM/.APP screening), plus CertStream `first_seen` and RDAP dates for the same domains | Live, read-only |
+| `sec_form_d` | `form_d_filings` (CIK, offering, issuer year, resolved domain) | Live, read-only |
+| `czds_delta` | Zone worker's daily added-domain files → `zone_first_seen` for **known** domains | On Railway the zone worker applies each day's file itself (`intel/zone_bridge.py`); this provider covers single-machine setups |
+| `legacy_founder_signals` | `founder_candidates` + verified OpenAlex/ORCID | Live, read-only |
+| `crunchbase`, `accelerator_directories`, `university_directories`, `research_databases` | — | Registered extension points; report "unavailable" until credentialed **and** implemented |
+| `manual`, `csv_import` | UI/API | Push-style (`intel/providers/manual.py`) |
+
+Bridges never write to legacy stores and add nothing to the CertStream
+listener's hot path. Storage policy: only companies the legacy screening
+retained are copied (not ghost, not parked/placeholder, live content, and ≥40
+words or a legacy fit ≥25: `INTEL_BRIDGE_MIN_WORDS`, `INTEL_BRIDGE_MIN_FIT`).
+
+### Add a discovery provider
+
+1. Create a class with the interface above in `intel/providers/<name>.py`;
+   map each record to an `Observation` (domain, `company_identifiers`,
+   `company_fields`, `domain_events`, `people`, `funding`, `provenance`).
+2. `register_provider(MyProvider.name, MyProvider)` at module bottom, and
+   import the module in `discovery._load_builtin_providers`.
+3. List credentials in `required_env`; `available()` must return `False`
+   with a reason when they are missing.
+4. Use `provenance="licensed:<name>"` for licensed data.
+5. Add a test with a fake upstream.
+
+## RDAP and CZDS
+
+Both are used for dates, and only for domains the intel store already
+tracks. The zone worker already turns CZDS into new-company discovery: it
+crawls each day's new registrations, and the ones its screening keeps arrive
+here through `legacy_screening`.
+
+**RDAP** (`intel/rdap.py`, job `rdap_lookup`, hourly, 40 per run, 300 per
+day by default)
+
+- Candidates: the primary domain of each active company with no registration
+  date. Never the CertStream or zone firehose.
+- The zone worker's existing RDAP cache is read first; those cost nothing.
+- Servers come from IANA's bootstrap registry (`data.iana.org/rdap/dns.json`,
+  cached for 7 days), so `.ai`, `.io`, `.dev` and the rest are covered, not
+  just `.com`/`.app`. If IANA is unreachable, the cached list (or the zone
+  worker's `.com`/`.app` servers) is used.
+- Per-registry throttle; a 429 stops calls to that registry for the batch.
+- Stored: registration date (as a `domain_registered` domain event),
+  registrar, expiry. The RDAP JSON is discarded.
+- Re-checked only after expiry (to catch a drop and re-registration). Not
+  found: 90 days. No RDAP for the TLD: 30 days. Errors: back off, give up
+  after 5 tries for 30 days.
+
+**CZDS** (`intel/zone_bridge.py`)
+
+- After each successful daily import, the zone worker streams that day's
+  `added.txt.gz` (100–165k names for `.com`) once, compares it against the
+  set of tracked domains for that TLD, and records `zone_first_seen` only for
+  matches. Nothing else from the file is stored.
+- It runs in the zone worker because the files live on that service's volume.
+  It is isolated: a failure is logged as an `intel_zone_bridge` event and
+  never fails the import. It only writes when the intel store is the shared
+  Postgres database (the zone worker already has `DATABASE_URL`).
+- Domains that become companies after their zone day get their date from
+  RDAP instead.
+
+## Website crawling
+
+[`intel/website.py`](../../intel/website.py). `SafeFetcher` allows only
+http/https on ports 80/443, rejects credentials in URLs and local hostnames,
+resolves every hop (including each redirect) and refuses if *any* address is
+non-public, then connects to the validated IP (no re-resolution, so DNS
+rebinding cannot redirect it). Bodies are capped at 2 MB; robots.txt is
+honoured (`deep_crawl.respect_robots`). Client-rendered pages are flagged
+`needs_browser_render`; no headless browser is bundled.
+
+Deep-crawl selection (`system_settings.deep_crawl`): priority = weighted sum
+of relevance (max mandate fit, else legacy screening fit, else 0.5 if
+unknown), freshness, data gap, founder gap, investor interest and mandate
+matches, independent of founder scores; threshold `min_priority`. A random
+`exploration_rate` slice of below-threshold companies is crawled too.
+
+## Person enrichment
+
+Interface ([`intel/enrichment.py`](../../intel/enrichment.py)):
+
+```python
+class PersonEnrichmentProvider(Protocol):
+    name: str
+    def status(self) -> ProviderStatus: ...
+    def estimate_cost(self, count: int) -> float: ...
+    def submit(self, requests: list[EnrichmentRequest]) -> list[EnrichmentResult]: ...   # ok | pending | not_found | error
+    def poll(self, external_run_id: str, requests) -> list[EnrichmentResult] | None: ... # None = still running
+```
+
+Implementations: `DisabledProvider` (default), `MockEnrichmentProvider`
+(fixtures only; output stamped `synthetic`; never invents profiles),
+`ApifyLinkedInProvider`.
+
+States (`person_enrichment.state`): `not_requested`, `queued`, `running`,
+`partially_enriched`, `successfully_enriched`, `stale`, `failed`,
+`provider_disabled`, `manual_review_required`, plus first/last enriched,
+count, completeness, estimated and actual cost, retries, failure reason and
+next refresh. Fresh profiles are not re-requested; refresh intervals are 30
+days with investor interest, 60 with recent activity, 180 otherwise.
+
+### Configure an authorised Apify integration
+
+Before enabling, confirm that the actor's data collection is permitted for
+your use (LinkedIn's terms restrict automated collection; the existing
+Founder Signals module deliberately does not scrape LinkedIn). This platform
+only collects professional fields; `normalize_profile` drops everything else.
+
+```env
+INTEL_ENRICHMENT_PROVIDER=apify
+APIFY_ENRICHMENT_ENABLED=true
+APIFY_API_TOKEN=…                      # sent as a Bearer header, never in URLs
+APIFY_LINKEDIN_ACTOR_ID=owner/actor-name
+APIFY_MAX_CONCURRENT_RUNS=3
+APIFY_DAILY_PROFILE_LIMIT=100
+APIFY_MONTHLY_BUDGET_USD=50
+APIFY_ESTIMATED_COST_PER_PROFILE_USD=0.01
+# Actor-specific shapes: inspect the chosen actor, then set these.
+APIFY_LINKEDIN_INPUT_TEMPLATE={"profileUrls": "{urls}"}
+APIFY_LINKEDIN_OUTPUT_MAPPING={"full_name":"fullName","headline":"headline", …}
+APIFY_MAPPING_VALIDATED=false          # set true only after checking real output
+```
+
+Steps:
+
+1. Pick the actor; run it manually on 2–3 consenting test profiles.
+2. Write `APIFY_LINKEDIN_INPUT_TEMPLATE` (`"{urls}"` is replaced by the list of
+   canonical profile URLs) and `APIFY_LINKEDIN_OUTPUT_MAPPING` (canonical
+   field → dotted path; lists use `{"path": …, "fields": {…}}`, see
+   `DEFAULT_APIFY_MAPPING`).
+3. Enable with `APIFY_MAPPING_VALIDATED=false`. Results are stored as
+   snapshots but routed to `manual_review_required`, not applied.
+4. Compare those snapshots with the actor's raw output; when correct, set
+   `APIFY_MAPPING_VALIDATED=true`.
+
+### Add an enrichment provider
+
+Implement the interface, add it to `active_provider()` behind an env
+selector, report usage through `record_usage`, keep credentials in env vars,
+and add a test with a fake transport (see `_FakeHTTP` in
+`tests/test_intel_enrichment_jobs.py`).
+
+## LLM provider
+
+[`intel/llm.py`](../../intel/llm.py). Off unless `INTEL_LLM_ENABLED=true`.
+`AnthropicProvider` uses the official SDK with structured JSON output and
+server-side refusal fallback. Model per task: `INTEL_LLM_MODEL_<TASK>`, else
+`INTEL_LLM_MODEL`, else `claude-opus-5-5`. Website text is fenced as
+untrusted data; outputs are schema-validated; quotes not found verbatim in
+the source are dropped; calls are logged and cached in `llm_calls`. Nothing
+in the default pipeline calls it yet; `run_task(conn, "website_evidence", text)`
+is the integration point.

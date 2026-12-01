@@ -1,5 +1,14 @@
 # Glasswing Sourcing
 
+## Venture Intelligence (V2)
+
+A thesis-agnostic company and founder intelligence layer (entities, signals,
+versioned scoring, investment mandates, blind investor evaluation, outreach)
+lives in [`intel/`](intel/) and the **Venture Intelligence** page of the web
+app. It reads the existing pipelines without modifying them. Start with
+[`docs/intel/ARCHITECTURE.md`](docs/intel/ARCHITECTURE.md); current state and
+pending integrations are in [`docs/intel/STATUS.md`](docs/intel/STATUS.md).
+
 ## Founder Signals
 
 The native Founder Signals early-warning module is documented in
