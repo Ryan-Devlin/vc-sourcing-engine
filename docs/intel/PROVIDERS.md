@@ -26,13 +26,39 @@ counted as duplicates rather than re-applied.
 | `sec_form_d` | `form_d_filings` (CIK, offering, issuer year, resolved domain) | Live, read-only |
 | `czds_delta` | Zone worker's daily added-domain files → `zone_first_seen` for **known** domains | On Railway the zone worker applies each day's file itself (`intel/zone_bridge.py`); this provider covers single-machine setups |
 | `legacy_founder_signals` | `founder_candidates` + verified OpenAlex/ORCID | Live, read-only |
-| `crunchbase`, `accelerator_directories`, `university_directories`, `research_databases` | — | Registered extension points; report "unavailable" until credentialed **and** implemented |
+| `show_hn` | Official Hacker News Show HN API, external product/project domains only | On by default. One list and up to 24 item requests per six-hour window. |
+| `crossref_research` | Recent papers and authors with authenticated ORCID | Set `INTEL_CROSSREF_TOPICS`. One query per day and at most 24 author–paper observations. |
+| `accelerator_directories`, `university_directories` | Approved CSV rosters of companies and founders | Set one approved public HTTPS CSV URL per provider. Up to 100 source rows per day. |
+| `crunchbase`, `research_databases` | — | Registered extension points; report "unavailable" until credentialed **and** implemented |
 | `manual`, `csv_import` | UI/API | Push-style (`intel/providers/manual.py`) |
 
 Bridges never write to legacy stores and add nothing to the CertStream
 listener's hot path. Storage policy: only companies the legacy screening
 retained are copied (not ghost, not parked/placeholder, live content, and ≥40
 words or a legacy fit ≥25: `INTEL_BRIDGE_MIN_WORDS`, `INTEL_BRIDGE_MIN_FIT`).
+
+### Public discovery and approved rosters
+
+Set `INTEL_CROSSREF_TOPICS` to a semicolon-separated list of technical topics.
+The worker rotates through one topic each day and saves selected bibliographic
+metadata. Paper authors appear as research leads in Founders. Founder roles
+and company websites require separate source evidence. Crossref
+topics are deployment settings and may be shared with Crossref as queries.
+Keep private mandate language out of those settings.
+
+Set `INTEL_ACCELERATOR_SOURCES` or `INTEL_UNIVERSITY_SOURCES` to an authorized
+public HTTPS CSV in the same format. List the newest records first. Required
+columns are `startup_id` (stable within the feed) and `source_url` (the public
+source for the claim). Optional columns are `company_url`, `company_name`,
+`description`, `founder_name`, `founder_linkedin`, `founder_orcid`,
+`launch_status`, and `announced_on` (ISO date). A founder without a company
+URL needs a personal LinkedIn or ORCID identifier. The value `stealth` in
+`launch_status` records an expressly disclosed stealth signal.
+
+These sources write compact, deduplicated observations to the intel store.
+Scoring applies the workspace's current mandate locally. Discovery makes
+zero Apify and LLM calls. Website follow-up uses the existing priority
+threshold, exploration slice and page budget.
 
 ### Add a discovery provider
 

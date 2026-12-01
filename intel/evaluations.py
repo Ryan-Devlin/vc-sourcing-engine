@@ -158,7 +158,9 @@ def _mandate_summaries(conn, workspace_id: str, entity_type: str, entity_id: str
         return []
     rows = conn.execute(
         "SELECT me.*, m.name FROM mandate_evaluations me JOIN mandates m ON m.mandate_id=me.mandate_id "
-        "WHERE me.workspace_id=? AND me.entity_type='company' AND me.entity_id=? AND me.is_latest=1",
+        "JOIN mandate_versions v ON v.mandate_id=m.mandate_id AND v.version=m.current_version "
+        "WHERE me.workspace_id=? AND me.entity_type='company' AND me.entity_id=? AND me.is_latest=1 "
+        "AND me.mandate_version_id=v.mandate_version_id AND m.active=1 AND m.archived=0",
         (workspace_id, entity_id)).fetchall()
     return [{"mandate_id": r["mandate_id"], "name": r["name"], "mandate_version_id": r["mandate_version_id"],
              "eligibility": r["eligibility"], "thesis_fit": r["thesis_fit"], "composite": r["composite"],

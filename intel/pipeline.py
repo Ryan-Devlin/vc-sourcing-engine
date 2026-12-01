@@ -29,8 +29,9 @@ def handle_run_provider(conn, payload: dict, job: dict) -> dict:
     conn.commit()
     # New/updated companies are picked up by the dirty sweep, which is cheap
     # and avoids threading entity ids through the provider interface.
-    jobs.enqueue(conn, "score_calculation", "sweep_dirty", {"limit": 500},
-                 idempotency_key=f"sweep:{_hour_key()}:{payload['provider']}", priority=150)
+    if result.get("created"):
+        jobs.enqueue(conn, "score_calculation", "sweep_dirty", {"limit": 500},
+                     coalesce_key="sweep_dirty", priority=150)
     return result
 
 
@@ -102,8 +103,21 @@ def handle_score_batch(conn, payload: dict, job: dict) -> dict:
 
 @jobs.register("evaluate_mandate")
 def handle_evaluate_mandate(conn, payload: dict, job: dict) -> dict:
-    return mandates.evaluate_and_store(conn, payload["workspace_id"], payload["mandate_id"],
-                                       payload.get("company_ids"))
+    workspace_id, mandate_id = payload["workspace_id"], payload["mandate_id"]
+    if payload.get("company_ids") is not None:
+        return mandates.evaluate_and_store(conn, workspace_id, mandate_id, payload["company_ids"])
+    mandate = mandates.get_mandate(conn, workspace_id, mandate_id)
+    version_id = payload.get("mandate_version_id") or mandate["mandate_version_id"]
+    batch_size = 100
+    company_ids = [r["company_id"] for r in conn.execute(
+        "SELECT company_id FROM companies WHERE status='active' AND company_id>? ORDER BY company_id LIMIT ?",
+        (payload.get("after", ""), batch_size + 1),
+    )]
+    result = mandates.evaluate_and_store(conn, workspace_id, mandate_id, company_ids[:batch_size],
+                                         expected_version=version_id)
+    if result.get("status") != "superseded" and len(company_ids) > batch_size:
+        mandates.enqueue_refresh(conn, mandate, after=company_ids[batch_size - 1])
+    return result
 
 
 @jobs.register("schedule_deep_crawls")
@@ -193,7 +207,8 @@ def detect_and_score(conn, entity_type: str, entity_id: str, *, trigger: str = "
 def sweep_dirty(conn, *, limit: int = 500) -> dict[str, Any]:
     """Score entities that changed since they were last scored."""
     done = 0
-    for table, pk, etype in (("companies", "company_id", "company"), ("people", "person_id", "person")):
+    # A company can use founder evidence from the same provider batch.
+    for table, pk, etype in (("people", "person_id", "person"), ("companies", "company_id", "company")):
         rows = conn.execute(
             f"SELECT {pk} AS id FROM {table} WHERE status='active' AND (scored_at='' OR updated_at>scored_at) "
             f"ORDER BY updated_at LIMIT ?", (int(limit),)).fetchall()
@@ -208,12 +223,19 @@ def tick(conn) -> dict[str, Any]:
     hour = _hour_key()
     day = utc_now()[:10]
     queued = []
+    disabled = {r["provider"] for r in conn.execute("SELECT provider FROM provider_state WHERE enabled=0")}
+    current_hour = int(datetime.now(timezone.utc).timestamp() // 3600)
     for name in discovery.provider_names():
+        if name in disabled:
+            continue
         provider = discovery.get_provider(name)
         ok, _ = provider.available()
         if ok:
-            queued.append(jobs.enqueue(conn, "domain_discovery", "run_provider", {"provider": name, "limit": 500},
-                                       idempotency_key=f"provider:{name}:{hour}"))
+            interval = getattr(provider, "interval_hours", None)
+            window = f"{interval}h:{current_hour // interval}" if interval else hour
+            queued.append(jobs.enqueue(conn, "domain_discovery", "run_provider",
+                                       {"provider": name, "limit": getattr(provider, "batch_limit", 500)},
+                                       idempotency_key=f"provider:{name}:{window}"))
     queued.append(jobs.enqueue(conn, "deep_crawl", "schedule_deep_crawls", {"limit": 25},
                                idempotency_key=f"schedule_crawls:{hour}"))
     queued.append(jobs.enqueue(conn, "founder_enrichment", "refresh_enrichment", {"limit": 100},

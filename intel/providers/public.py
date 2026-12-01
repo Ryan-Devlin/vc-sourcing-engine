@@ -1,0 +1,287 @@
+"""Small, bounded discovery pulls from public APIs and approved rosters."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import os
+import re
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
+from urllib.parse import quote, urlencode, urlsplit
+
+from ..classify import classify_text
+from ..discovery import Observation, PersonRef, register_provider
+from ..normalize import classify_linkedin, normalize_domain, normalize_url
+from ..util import as_bool, content_hash, dumps, loads, utc_now
+from ..website import RobotsPolicy, SafeFetcher
+
+HN_API = "https://hacker-news.firebaseio.com/v0"
+CROSSREF_API = "https://api.crossref.org/works"
+PLATFORM_DOMAINS = frozenset({
+    "ycombinator.com", "github.com", "gitlab.com", "codeberg.org", "linkedin.com", "x.com", "twitter.com",
+    "youtube.com", "youtu.be", "reddit.com", "substack.com", "medium.com", "notion.so", "producthunt.com",
+    "doi.org", "arxiv.org", "huggingface.co", "npmjs.com", "pypi.org", "archive.org",
+})
+_ORCID = re.compile(r"(?:https://orcid\.org/)?(\d{4}-\d{4}-\d{4}-\d{3}[\dX])", re.I)
+_DOI = re.compile(r"10\.\d{4,9}/\S+", re.I)
+
+
+def _text(value, limit=300):
+    return " ".join(str(value or "").split())[:limit]
+
+
+def _read_json(fetcher, url):
+    result = fetcher.fetch(url)
+    if result.status != 200 or result.error:
+        raise RuntimeError(f"Discovery feed returned HTTP {result.status or 'unavailable'}")
+    return json.loads(result.text)
+
+
+def _company_url(value):
+    url = normalize_url(_text(value, 1000))
+    domain = normalize_domain(url)
+    if not domain or domain in PLATFORM_DOMAINS:
+        return "", ""
+    return url, domain
+
+
+def _day(value):
+    try:
+        return date.fromisoformat(str(value)).isoformat()
+    except ValueError:
+        return ""
+
+
+def _company_fields(description):
+    sectors = classify_text(description).sectors
+    return {"description": description, **({"sectors": sectors, "sector": sectors[0]} if sectors else {})}
+
+
+class ShowHNProvider:
+    name = "show_hn"
+    description = "Public Show HN product and project launches with an external website."
+    required_env = ()
+    interval_hours = 6
+    batch_limit = 24
+
+    def __init__(self, fetcher=None):
+        self.fetcher = fetcher or SafeFetcher(timeout=5, max_bytes=96_000,
+                                              extra_content_types=("application/json",), https_only=True)
+
+    def available(self):
+        enabled = as_bool(os.getenv("INTEL_SHOW_HN_ENABLED", "true"))
+        return enabled, "" if enabled else "INTEL_SHOW_HN_ENABLED is false"
+
+    def fetch(self, watermark, limit):
+        cap = max(1, min(limit, self.batch_limit))
+        after = int(watermark or 0)
+        feed = _read_json(self.fetcher, f"{HN_API}/showstories.json")
+        ids = sorted({item for item in feed if type(item) is int and item > after})
+        ids = ids[:cap] if after else ids[-cap:]
+        observations = []
+        if not ids:
+            return [], watermark
+        with ThreadPoolExecutor(max_workers=min(4, len(ids))) as pool:
+            stories = list(pool.map(lambda item: _read_json(self.fetcher, f"{HN_API}/item/{item}.json"), ids))
+        for story_id, story in zip(ids, stories):
+            if not isinstance(story, dict) or story.get("deleted") or story.get("dead"):
+                continue
+            title = _text(story.get("title"))
+            url, domain = _company_url(story.get("url"))
+            match = re.match(r"Show HN:\s+(.+)", title, re.I)
+            if not match or not domain:
+                continue
+            description = match[1]
+            posted = story.get("time")
+            event_at = (datetime.fromtimestamp(posted, timezone.utc).isoformat().replace("+00:00", "Z")
+                        if type(posted) is int and 0 < posted < 4_102_444_800 else "")
+            observations.append(Observation(
+                provider=self.name, external_id=str(story_id), domain=domain,
+                original_url=f"https://news.ycombinator.com/item?id={story_id}",
+                event_type="public_product_demo", event_at=event_at, confidence=0.5,
+                company_fields=_company_fields(description),
+                payload={"title": title, "submitted_url": url},
+            ))
+        return observations, str(ids[-1]) if ids else watermark
+
+
+class CrossrefProvider:
+    name = "crossref_research"
+    description = "Recent paper metadata and authenticated ORCID author identities from configured technical topics."
+    required_env = ("INTEL_CROSSREF_TOPICS",)
+    interval_hours = 24
+    batch_limit = 24
+
+    def __init__(self, fetcher=None):
+        self.fetcher = fetcher or SafeFetcher(timeout=12, max_bytes=750_000,
+                                              extra_content_types=("application/json",), https_only=True)
+
+    @property
+    def topics(self):
+        return list(dict.fromkeys(_text(item, 120) for item in os.getenv("INTEL_CROSSREF_TOPICS", "").split(";")
+                                  if _text(item)))[:14]
+
+    def available(self):
+        return bool(self.topics), "" if self.topics else "Set INTEL_CROSSREF_TOPICS to technical research topics"
+
+    def fetch(self, watermark, limit):
+        topics = self.topics
+        cap = max(1, min(limit, self.batch_limit))
+        cursor = int(watermark or 0) % len(topics)
+        cutoff = (datetime.now(timezone.utc).date() - timedelta(days=120)).isoformat()
+        indexed_since = (datetime.now(timezone.utc).date() - timedelta(days=14)).isoformat()
+        params = {
+            "query.bibliographic": topics[cursor], "rows": cap, "sort": "score",
+            "filter": f"has-authenticated-orcid:1,from-pub-date:{cutoff},from-index-date:{indexed_since}",
+            "select": "DOI,title,author,published,container-title",
+        }
+        contact = os.getenv("INTEL_CROSSREF_MAILTO", "").strip()
+        if contact:
+            params["mailto"] = contact
+        result = _read_json(self.fetcher, f"{CROSSREF_API}?{urlencode(params)}")
+        observations = {}
+        for work in result["message"]["items"][:cap]:
+            title = _text(next(iter(work.get("title") or []), ""))
+            doi = _text(work.get("DOI")).lower()
+            if not title or not _DOI.fullmatch(doi):
+                continue
+            url = "https://doi.org/" + quote(doi, safe="/")
+            parts = (work.get("published", {}).get("date-parts") or [[]])[0]
+            year = str(parts[0]) if parts and isinstance(parts[0], int) else ""
+            event_at = _day("-".join(f"{part:02d}" for part in parts[:3])) if (
+                len(parts) >= 3 and all(isinstance(part, int) for part in parts[:3])
+            ) else ""
+            venue = _text(next(iter(work.get("container-title") or []), ""), 160)
+            authors_kept = 0
+            for author in (work.get("author") or [])[:30]:
+                match = _ORCID.fullmatch(_text(author.get("ORCID")))
+                name = _text(f"{author.get('given') or ''} {author.get('family') or ''}", 160)
+                if not match or author.get("authenticated-orcid") is not True or not name or not author.get("family"):
+                    continue
+                orcid = match[1].upper()
+                key = f"{doi}:{orcid}"
+                observations[key] = Observation(
+                    provider=self.name, external_id=key, original_url=url, create_company=False, subject_type="person",
+                    event_type="research_publication", event_at=event_at, confidence=0.85,
+                    payload={"title": title, "doi": doi, "year": year}, people=[PersonRef(
+                        full_name=name, identifiers={"orcid": orcid},
+                        publications=[{"title": title, "doi": doi, "url": url, "year": year, "venue": venue}],
+                    )],
+                )
+                if len(observations) >= cap:
+                    return list(observations.values()), str((cursor + 1) % len(topics))
+                authors_kept += 1
+                if authors_kept == 2:
+                    break
+        return list(observations.values()), str((cursor + 1) % len(topics))
+
+
+class ApprovedRosterProvider:
+    """Read a single approved CSV publication, with a per-file resume offset."""
+
+    interval_hours = 24
+    batch_limit = 100
+
+    def __init__(self, fetcher=None):
+        self.fetcher = fetcher or SafeFetcher(timeout=10, max_bytes=1_500_000,
+                                              extra_content_types=("text/csv", "application/csv"), https_only=True)
+
+    @property
+    def url(self):
+        return os.getenv(self.required_env[0], "").strip()
+
+    def available(self):
+        try:
+            url = urlsplit(self.url)
+            https_port = url.port in (None, 443)
+        except ValueError:
+            return False, f"Invalid URL in {self.required_env[0]}"
+        ok = url.scheme == "https" and https_port and bool(url.hostname) and not (url.username or url.password)
+        return ok, "" if ok else f"Configure an approved HTTPS CSV in {self.required_env[0]}"
+
+    def fetch(self, watermark, limit):
+        if not RobotsPolicy(self.fetcher).allowed(self.url):
+            raise RuntimeError("Roster feed is disallowed by robots.txt")
+        response = self.fetcher.fetch(self.url)
+        if not response.ok or urlsplit(response.final_url or self.url).scheme != "https":
+            raise RuntimeError(f"Roster download unavailable (HTTP {response.status})")
+        fingerprint = content_hash(response.text)
+        checkpoint = loads(watermark, {})
+        offset = int(checkpoint.get("offset", 0)) if checkpoint.get("hash") == fingerprint else 0
+        if checkpoint.get("hash") == fingerprint and checkpoint.get("finished"):
+            return [], watermark
+        reader = csv.DictReader(io.StringIO(response.text.lstrip("\ufeff")))
+        if not {"startup_id", "source_url"} <= set(reader.fieldnames or []):
+            raise ValueError("Roster CSV must include startup_id and source_url")
+        observations = []
+        scanned = offset
+        cap = max(1, min(limit, self.batch_limit))
+        for scanned, row in enumerate(reader, 1):
+            if scanned <= offset:
+                continue
+            if scanned > offset + cap:
+                return observations, dumps({"hash": fingerprint, "offset": scanned - 1})
+            observations.extend(self._observations(row))
+        return observations, dumps({"hash": fingerprint, "offset": scanned, "finished": True})
+
+    def _observations(self, row):
+        record_id = _text(row.get("startup_id"), 100)
+        source_url = normalize_url(_text(row.get("source_url"), 1000))
+        if not record_id or not source_url.startswith("https://"):
+            return []
+        _, domain = _company_url(row.get("company_url"))
+        name = _text(row.get("company_name"), 160)
+        description = _text(row.get("description"))
+        announced = _day(row.get("announced_on"))
+        phase = _text(row.get("launch_status"), 30).lower()
+        if phase not in {"stealth", "pre_launch", "beta", "launched"}:
+            phase = ""
+        items = []
+        if domain:
+            fields = _company_fields(description)
+            if phase:
+                fields["product_maturity"] = "pre_launch" if phase == "stealth" else phase
+            items.append(Observation(
+                provider=self.name,
+                external_id=f"co:{record_id}:{content_hash([domain, name, description, phase, announced, source_url])[:16]}",
+                domain=domain, original_url=source_url, event_type="roster_listing", event_at=announced,
+                company_name=name, company_fields=fields, confidence=0.75, payload={"launch_status": phase},
+            ))
+        founder = _text(row.get("founder_name"), 160)
+        ids = {}
+        linkedin = classify_linkedin(_text(row.get("founder_linkedin"), 600))
+        orcid = _ORCID.fullmatch(_text(row.get("founder_orcid")))
+        if linkedin.is_person:
+            ids["linkedin"] = linkedin.canonical_url
+        if orcid:
+            ids["orcid"] = orcid[1].upper()
+        if founder and (ids or domain):
+            items.append(Observation(
+                provider=self.name,
+                external_id=f"person:{record_id}:{content_hash([founder, ids, domain, phase, announced, source_url])[:16]}",
+                domain=domain, original_url=source_url, create_company=False, subject_type="person",
+                event_type="declared_stealth" if phase == "stealth" else "founder_roster_listing",
+                event_at=announced, confidence=0.75, payload={"launch_status": phase}, people=[PersonRef(
+                    full_name=founder, identifiers=ids, relationship_type="founder", title="Founder",
+                    confidence=0.75, evidence="Founder identified in the published roster",
+                )],
+            ))
+        return items
+
+
+class AcceleratorRosterProvider(ApprovedRosterProvider):
+    name = "accelerator_directories"
+    description = "Accelerator and incubator company and founder rosters from an approved public CSV."
+    required_env = ("INTEL_ACCELERATOR_SOURCES",)
+
+
+class UniversityRosterProvider(ApprovedRosterProvider):
+    name = "university_directories"
+    description = "University spinout company and founder rosters from an approved public CSV."
+    required_env = ("INTEL_UNIVERSITY_SOURCES",)
+
+
+for _provider in (ShowHNProvider, CrossrefProvider, AcceleratorRosterProvider, UniversityRosterProvider):
+    register_provider(_provider.name, _provider)

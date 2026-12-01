@@ -832,12 +832,7 @@ def apply_profile(conn, person_id: str, provider_name: str, profile: dict[str, A
         entities.add_education(conn, person_id, source=provider_name, snapshot_id=snapshot_id,
                                verification=verification, **school)
     for pub in profile["publications"]:
-        conn.execute(
-            "INSERT INTO publications(publication_id,person_id,title,venue,year,doi,url,source,created_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(publication_id) DO NOTHING",
-            (stable_id("pub", person_id, pub["title"].lower()), person_id, pub["title"], pub.get("venue", ""),
-             pub.get("year", ""), pub.get("doi", ""), pub.get("url", ""), provider_name, utc_now()),
-        )
+        entities.add_publication(conn, person_id, source=provider_name, **pub)
     for kind, items in (("patent", profile["patents"]), ("honor", profile["honors"])):
         for item in items:
             sub_kind = item.get("kind") or kind

@@ -171,7 +171,9 @@ def create_mandate(conn, workspace_id: str, definition: dict[str, Any], *, actor
     _insert_version(conn, mandate_id, 1, definition, actor=actor, note=note or "created")
     audit(conn, "mandate_created", entity_type="mandate", entity_id=mandate_id, actor=actor, workspace_id=workspace_id,
           after={"name": definition["name"]})
-    return get_mandate(conn, workspace_id, mandate_id)
+    mandate = get_mandate(conn, workspace_id, mandate_id)
+    enqueue_refresh(conn, mandate)
+    return mandate
 
 
 def create_from_template(conn, workspace_id: str, template: str, *, actor: str) -> dict[str, Any]:
@@ -215,8 +217,9 @@ def list_mandates(conn, workspace_id: str, *, include_archived: bool = False) ->
     for row in rows:
         item = dict(row)
         counts = conn.execute(
-            "SELECT eligibility, count(*) AS n FROM mandate_evaluations WHERE mandate_id=? AND is_latest=1 GROUP BY eligibility",
-            (row["mandate_id"],)).fetchall()
+            "SELECT eligibility, count(*) AS n FROM mandate_evaluations WHERE mandate_id=? AND mandate_version_id=? "
+            "AND is_latest=1 GROUP BY eligibility",
+            (row["mandate_id"], f"{row['mandate_id']}:v{row['current_version']}")).fetchall()
         item["eligibility_counts"] = {c["eligibility"]: int(c["n"]) for c in counts}
         result.append(item)
     return result
@@ -232,7 +235,10 @@ def update_mandate(conn, workspace_id: str, mandate_id: str, definition: dict[st
                  (version, definition["name"], definition["description"], utc_now(), mandate_id))
     audit(conn, "mandate_versioned", entity_type="mandate", entity_id=mandate_id, actor=actor, workspace_id=workspace_id,
           after={"version": version, "note": note})
-    return get_mandate(conn, workspace_id, mandate_id)
+    current = get_mandate(conn, workspace_id, mandate_id)
+    if current["active"] and not current["archived"]:
+        enqueue_refresh(conn, current)
+    return current
 
 
 def duplicate_mandate(conn, workspace_id: str, mandate_id: str, *, actor: str, name: str = "") -> dict[str, Any]:
@@ -243,10 +249,24 @@ def duplicate_mandate(conn, workspace_id: str, mandate_id: str, *, actor: str, n
 
 
 def set_active(conn, workspace_id: str, mandate_id: str, active: bool, *, actor: str) -> None:
-    _own(conn, workspace_id, mandate_id)
+    previous = _own(conn, workspace_id, mandate_id)
     conn.execute("UPDATE mandates SET active=?, updated_at=? WHERE mandate_id=?", (int(active), utc_now(), mandate_id))
     audit(conn, "mandate_activated" if active else "mandate_deactivated", entity_type="mandate", entity_id=mandate_id,
           actor=actor, workspace_id=workspace_id)
+    if active and not previous["active"]:
+        enqueue_refresh(conn, get_mandate(conn, workspace_id, mandate_id))
+
+
+def enqueue_refresh(conn, mandate: dict, *, after: str = "") -> str:
+    from . import jobs
+
+    version_id = mandate["mandate_version_id"]
+    return jobs.enqueue(
+        conn, "mandate_evaluation", "evaluate_mandate",
+        {"workspace_id": mandate["workspace_id"], "mandate_id": mandate["mandate_id"],
+         "mandate_version_id": version_id, "after": after},
+        coalesce_key=f"mandate_refresh:{version_id}:{after}", priority=180,
+    )
 
 
 def versions(conn, workspace_id: str, mandate_id: str) -> list[dict[str, Any]]:
@@ -526,8 +546,18 @@ def compact_result(result: dict[str, Any]) -> dict[str, Any]:
 
 
 def evaluate_and_store(conn, workspace_id: str, mandate_id: str, company_ids: list[str] | None = None, *,
-                       limit: int = 5000) -> dict[str, Any]:
+                       limit: int = 5000, expected_version: str = "") -> dict[str, Any]:
+    from .db import is_postgres
+
+    if is_postgres(conn):
+        # Serialize changes to "latest" during an edit or overlapping
+        # incremental and backfill runs.
+        conn.execute("SELECT mandate_id FROM mandates WHERE workspace_id=? AND mandate_id=? FOR UPDATE",
+                     (workspace_id, mandate_id)).fetchone()
     mandate = get_mandate(conn, workspace_id, mandate_id)
+    if expected_version and (mandate["mandate_version_id"] != expected_version
+                             or not mandate["active"] or mandate["archived"]):
+        return {"mandate_id": mandate_id, "evaluated": 0, "status": "superseded"}
     definition = mandate["definition"]
     if company_ids is None:
         company_ids = [r["company_id"] for r in conn.execute(
@@ -562,7 +592,8 @@ def evaluate_company_all_mandates(conn, company_id: str) -> int:
     Each workspace's results stay in that workspace; this only saves a
     worker from iterating workspaces itself.
     """
-    rows = conn.execute("SELECT mandate_id, workspace_id FROM mandates WHERE active=1 AND archived=0").fetchall()
+    rows = conn.execute("SELECT mandate_id, workspace_id FROM mandates WHERE active=1 AND archived=0 "
+                        "ORDER BY mandate_id").fetchall()
     for row in rows:
         evaluate_and_store(conn, row["workspace_id"], row["mandate_id"], [company_id])
     return len(rows)

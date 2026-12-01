@@ -18,7 +18,7 @@ from typing import Any, Callable, Protocol
 
 from . import entities
 from .normalize import normalize_domain, normalize_url
-from .util import dumps, new_id, stable_id, utc_now
+from .util import age_days, dumps, new_id, stable_id, utc_now
 
 
 @dataclass
@@ -32,6 +32,7 @@ class PersonRef:
     evidence: str = ""
     employment: list[dict[str, Any]] = field(default_factory=list)
     education: list[dict[str, Any]] = field(default_factory=list)
+    publications: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -55,8 +56,11 @@ class Observation:
     people: list[PersonRef] = field(default_factory=list)
     funding: dict[str, Any] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    subject_type: str = ""
 
     def normalized_domain(self) -> str:
+        if self.subject_type == "person" and not self.domain:
+            return ""
         return normalize_domain(self.domain or self.original_url)
 
     def dedupe_key(self) -> str:
@@ -128,6 +132,7 @@ def ingest_observation(conn, obs: Observation) -> dict[str, Any]:
     company_id = ""
     company_created = False
     people_linked = 0
+    person_ids = []
     # Human input is attributed to the human (and audited); automated input
     # to its provider (recorded by this observation, not the audit log).
     actor = str(obs.metadata.get("actor") or "") if obs.provenance == "manual" else ""
@@ -163,6 +168,8 @@ def ingest_observation(conn, obs: Observation) -> dict[str, Any]:
                 entities.add_employment(conn, person_id, source=obs.provider, **job)
             for school in ref.education:
                 entities.add_education(conn, person_id, source=obs.provider, **school)
+            for publication in ref.publications:
+                entities.add_publication(conn, person_id, source=obs.provider, **publication)
             if company_id and ref.relationship_type:
                 entities.link_person_company(
                     conn, company_id=company_id, person_id=person_id, relationship_type=ref.relationship_type,
@@ -171,6 +178,13 @@ def ingest_observation(conn, obs: Observation) -> dict[str, Any]:
                     verification="self_reported" if obs.provider.startswith("manual") else "extracted",
                 )
             people_linked += 1
+            person_ids.append(person_id)
+            if ref.publications:
+                conn.execute("UPDATE people SET updated_at=? WHERE person_id=?", (now, person_id))
+                conn.execute(
+                    "UPDATE companies SET updated_at=? WHERE company_id IN "
+                    "(SELECT company_id FROM company_people WHERE person_id=?)", (now, person_id),
+                )
         if company_id and obs.funding:
             f = obs.funding
             conn.execute(
@@ -185,11 +199,17 @@ def ingest_observation(conn, obs: Observation) -> dict[str, Any]:
                  dumps(f.get("investors", [])), int(bool(f.get("institutional"))), obs.provider,
                  f.get("source_url", obs.original_url), observation_id, now),
             )
-        entity_type = "company" if company_id else ""
+        if len(person_ids) == 1 and (obs.subject_type == "person" or not company_id):
+            entity_type, entity_id = "person", person_ids[0]
+            conn.execute("UPDATE people SET updated_at=? WHERE person_id=?", (now, entity_id))
+        else:
+            entity_type, entity_id = ("company", company_id) if company_id else ("", "")
+        if company_id and obs.event_type == "public_product_demo":
+            conn.execute("UPDATE companies SET updated_at=? WHERE company_id=?", (now, company_id))
         conn.execute(
             "UPDATE discovery_observations SET status='processed', entity_type=?, entity_id=?, processed_at=? "
             "WHERE observation_id=?",
-            (entity_type, company_id, utc_now(), observation_id),
+            (entity_type, entity_id, utc_now(), observation_id),
         )
     except Exception as exc:
         conn.execute(
@@ -240,9 +260,7 @@ def get_provider(name: str) -> DiscoveryProvider:
 
 
 def _load_builtin_providers() -> None:
-    # Always import both: an early "registry not empty" exit let whichever
-    # module happened to be imported first hide the other's providers.
-    from .providers import external, legacy  # noqa: F401  (registers on first import)
+    from .providers import external, legacy, public  # noqa: F401 (registers on first import)
 
 
 def provider_status(conn) -> list[dict[str, Any]]:
@@ -262,6 +280,7 @@ def provider_status(conn) -> list[dict[str, Any]]:
             "enabled": bool(state["enabled"]) if state else True,
             "watermark": state["watermark"] if state else "",
             "last_run": dict(last) if last else None,
+            "interval_hours": getattr(provider, "interval_hours", 1),
         })
     return result
 
@@ -283,6 +302,13 @@ def run_provider(conn, name: str, *, limit: int = 500) -> dict[str, Any]:
     state = conn.execute("SELECT * FROM provider_state WHERE provider=?", (name,)).fetchone()
     if state and not state["enabled"]:
         return {"provider": name, "status": "disabled"}
+    interval = getattr(provider, "interval_hours", None)
+    if interval:
+        last = conn.execute("SELECT started_at FROM provider_runs WHERE provider=? ORDER BY started_at DESC LIMIT 1",
+                            (name,)).fetchone()
+        age = age_days(last["started_at"]) if last else None
+        if age is not None and age * 24 < interval / 2:
+            return {"provider": name, "status": "cooldown"}
     watermark = state["watermark"] if state else ""
     run_id = new_id("prun")
     conn.execute(

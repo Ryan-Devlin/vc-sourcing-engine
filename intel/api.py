@@ -667,12 +667,10 @@ def export_mandate(mandate_id: str, member: dict = Depends(can("export"))):
 @router.post("/mandates/{mandate_id}/evaluate")
 def evaluate_mandate(mandate_id: str, inline: bool = False, member: dict = Depends(can("manage_mandates"))):
     def run(conn):
-        mandates.get_mandate(conn, member["workspace_id"], mandate_id)  # ownership check
+        mandate = mandates.get_mandate(conn, member["workspace_id"], mandate_id)
         if inline:
             return mandates.evaluate_and_store(conn, member["workspace_id"], mandate_id, limit=2000)
-        return {"job_id": jobs.enqueue(conn, "mandate_evaluation", "evaluate_mandate",
-                                       {"workspace_id": member["workspace_id"], "mandate_id": mandate_id},
-                                       idempotency_key=f"evaluate:{mandate_id}:{int(time.time())}")}
+        return {"job_id": mandates.enqueue_refresh(conn, mandate)}
     return _with_conn(run)
 
 

@@ -324,6 +324,18 @@ def detect_person_signals(conn, person_id: str) -> dict[str, Any]:
     if any(i["scheme"] in {"orcid", "openalex"} for i in identifiers):
         emit("has_research_identifier", value={"schemes": sorted({i["scheme"] for i in identifiers})}, confidence=0.9)
 
+    roster = conn.execute(
+        "SELECT observation_id, provider, event_at, discovered_at, original_url FROM discovery_observations "
+        "WHERE entity_type='person' AND entity_id=? AND event_type='declared_stealth' "
+        "ORDER BY COALESCE(NULLIF(event_at,''),discovered_at) DESC LIMIT 1", (person_id,),
+    ).fetchone()
+    if roster:
+        emit("entered_stealth", "declared_stealth", source=roster["provider"], confidence=0.75,
+             verification="extracted", event_at=roster["event_at"] or roster["discovered_at"],
+             explanation="Published roster identifies this person as a founder building in stealth",
+             value={"event_date_known": bool(roster["event_at"])},
+             evidence=[{"observation_id": roster["observation_id"], "source_url": roster["original_url"]}])
+
     # --- dated events from career history
     events = [dict(r) for r in conn.execute(
         "SELECT * FROM career_events WHERE person_id=? ORDER BY detected_at", (person_id,))]
@@ -538,6 +550,15 @@ def detect_company_signals(conn, company_id: str) -> dict[str, Any]:
     if page_kinds & {"research"}:
         emit("technical_release", event_at=_first_seen_kind(snapshots, "research"), confidence=0.45,
              explanation="Research/technical page first observed")
+    demo = conn.execute(
+        "SELECT observation_id, provider, event_at, original_url FROM discovery_observations "
+        "WHERE entity_type='company' AND entity_id=? AND event_type='public_product_demo' AND event_at<>'' "
+        "ORDER BY event_at DESC LIMIT 1", (company_id,),
+    ).fetchone()
+    if demo:
+        emit("recent_product_launch", "public_product_demo", event_at=demo["event_at"], source=demo["provider"],
+             confidence=0.5, verification="self_reported", explanation="Product or project demo shared on Show HN",
+             evidence=[{"observation_id": demo["observation_id"], "source_url": demo["original_url"]}])
     if company["product_maturity"] in {"launched", "beta", "commercial_traction"}:
         stealth_before = conn.execute(
             "SELECT count(*) AS n FROM website_snapshots WHERE company_id=? AND (text_excerpt LIKE ? OR text_excerpt LIKE ?)",

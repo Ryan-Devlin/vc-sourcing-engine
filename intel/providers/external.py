@@ -38,23 +38,11 @@ class CrunchbaseProvider(_CredentialedProvider):
     required_env = ("CRUNCHBASE_API_KEY",)
 
 
-class AcceleratorDirectoryProvider(_CredentialedProvider):
-    name = "accelerator_directories"
-    description = "Accelerator and incubator cohort directories (configure approved source URLs)."
-    required_env = ("INTEL_ACCELERATOR_SOURCES",)
-
-
-class UniversityDirectoryProvider(_CredentialedProvider):
-    name = "university_directories"
-    description = "University venture and spinout directories (configure approved source URLs)."
-    required_env = ("INTEL_UNIVERSITY_SOURCES",)
-
-
 class ResearchDatabaseProvider(_CredentialedProvider):
     name = "research_databases"
     description = "Research commercialisation signals (OpenAlex / ORCID / patents) for known people."
     required_env = ("INTEL_RESEARCH_PROVIDER",)
 
 
-for _cls in (CrunchbaseProvider, AcceleratorDirectoryProvider, UniversityDirectoryProvider, ResearchDatabaseProvider):
+for _cls in (CrunchbaseProvider, ResearchDatabaseProvider):
     register_provider(_cls.name, _cls)

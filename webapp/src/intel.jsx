@@ -512,15 +512,27 @@ function FilterGroup({ node, onChange, type, onRemove, depth = 0 }) {
 const COMPANY_SORTS = [["quality", "Company quality"], ["temperature", "Company temperature"], ["team", "Founding-team strength"], ["confidence", "Data confidence"], ["discovered", "Discovery freshness"], ["added", "Date added"], ["enriched", "Last enriched"], ["stage", "Funding stage"], ["name", "Name"]];
 const PERSON_SORTS = [["quality", "Founder quality"], ["temperature", "Founder temperature"], ["recent_activity", "Recent entrepreneurial activity"], ["confidence", "Data confidence"], ["discovered", "Date discovered"], ["added", "Date added"], ["name", "Name"]];
 const VIEW_OPTIONS = [["cards", "Cards", LayoutGrid], ["table", "Table", Rows3]];
+const DISCOVERY_VIEWS = {
+  company: [
+    ["domains", "Known domains", { field: "domain", cmp: "exists" }],
+    ["launches", "Show HN launches", { field: "discovery_source", value: "show_hn" }],
+  ],
+  person: [
+    ["stealth", "Stealth signals", { field: "signal", value: "entered_stealth" }],
+    ["research", "Research leads", { field: "discovery_source", value: "crossref_research" }],
+    ["independent", "No company linked", { field: "has_company", value: false }],
+  ],
+};
 
 function EntityBrowser({ type }) {
   const isCompany = type === "company";
   const [view, setViewState] = useState(() => (readStore("local", `intelView:${type}`, "cards") === "table" ? "table" : "cards"));
   const [draft, setDraft] = useState(emptyGroup());
   const [applied, setApplied] = useState(null);
-  const [sort, setSort] = useState("quality");
+  const [sortChoice, setSort] = useState("");
   const [direction, setDirection] = useState("desc");
-  const [mandateId, setMandateId] = useState("");
+  const [mandateChoice, setMandateId] = useState(null);
+  const [discoveryView, setDiscoveryView] = useState("");
   const [offset, setOffset] = useState(0);
   const [showFilters, setShowFilters] = useState(false);
   const [text, setText] = useState("");
@@ -528,6 +540,13 @@ function EntityBrowser({ type }) {
   const [saving, setSaving] = useState(false);
   const pageSize = view === "cards" ? 24 : 50;
   const mandates = useIntel("/api/intel/mandates");
+  const activeMandates = (mandates.data?.rows || []).filter((m) => m.active && !m.archived);
+  const inferredMandate = activeMandates.length === 1 ? activeMandates[0].mandate_id : "";
+  const mandateId = mandateChoice ?? (isCompany ? inferredMandate : "");
+  const sort = (mandateId || !["thesis_fit", "composite"].includes(sortChoice) ? sortChoice : "")
+    || (isCompany && mandateId ? "thesis_fit" : "quality");
+  const presets = DISCOVERY_VIEWS[type];
+  const preset = presets.find(([key]) => key === discoveryView)?.[2];
   const searches = useIntel("/api/intel/saved-searches");
   useEffect(() => {
     const t = setTimeout(() => setQuery(text.trim()), 250);
@@ -535,9 +554,9 @@ function EntityBrowser({ type }) {
   }, [text]);
   useEffect(() => setOffset(0), [query]);
   const filters = useMemo(() => {
-    const parts = [applied, query ? { field: "text", cmp: "contains", value: query } : null].filter(Boolean);
+    const parts = [applied, preset, query ? { field: "text", cmp: "contains", value: query } : null].filter(Boolean);
     return parts.length ? { op: "and", conditions: parts } : null;
-  }, [applied, query]);
+  }, [applied, preset, query]);
   const result = usePost(isCompany ? "/api/intel/companies/search" : "/api/intel/people/search",
     { filters, sort, direction, mandate_id: mandateId, limit: pageSize, offset });
   const action = useAction();
@@ -557,7 +576,8 @@ function EntityBrowser({ type }) {
   };
   const changeMandate = (id) => {
     setMandateId(id);
-    if (!id && ["thesis_fit", "composite"].includes(sort)) setSort("quality");
+    if (isCompany || (!id && sort === "thesis_fit")) setSort("");
+    if (isCompany) setDirection("desc");
     setOffset(0);
   };
   const apply = () => {
@@ -567,6 +587,7 @@ function EntityBrowser({ type }) {
   const clear = () => {
     setDraft(emptyGroup());
     setApplied(null);
+    setDiscoveryView("");
     setOffset(0);
   };
   const saveSearch = (name, shared) => call("/api/intel/saved-searches", {
@@ -583,6 +604,7 @@ function EntityBrowser({ type }) {
     const q = s.query || {};
     setApplied(q.filters || null);
     setDraft(q.filters?.op ? q.filters : emptyGroup());
+    setDiscoveryView("");
     setText("");
     setQuery("");
     setSort(q.sort || "quality");
@@ -606,8 +628,8 @@ function EntityBrowser({ type }) {
         eyebrow="Discover"
         title={isCompany ? "Companies" : "Founders"}
         description={isCompany
-          ? "Every company the platform has found, ranked by evidence. A score marked insufficient means not yet known, not weak."
-          : "Founders and the people around them, ranked by evidence of quality and recent entrepreneurial activity."}
+            ? "Search company domains and rank them against an active investment mandate."
+            : "Browse founders, disclosed stealth activity, and research leads."}
         actions={<Segmented options={VIEW_OPTIONS} value={view} onChange={setView} />}
       />
       <div className="card-toolbar">
@@ -622,7 +644,12 @@ function EntityBrowser({ type }) {
           </button>
           <select className="select" aria-label="Rank against a mandate" value={mandateId} onChange={(e) => changeMandate(e.target.value)}>
             <option value="">No mandate</option>
-            {(mandates.data?.rows || []).map((m) => <option key={m.mandate_id} value={m.mandate_id}>{m.name}</option>)}
+            {activeMandates.map((m) => <option key={m.mandate_id} value={m.mandate_id}>{m.name}</option>)}
+          </select>
+          <select className="select" aria-label="Discovery view" value={discoveryView}
+            onChange={(e) => { setDiscoveryView(e.target.value); setOffset(0); }}>
+            <option value="">{isCompany ? "All companies" : "All people"}</option>
+            {presets.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
           </select>
         </div>
         <div className="group">
@@ -1460,6 +1487,7 @@ function PersonSources({ p }) {
   const identifiers = p.identifiers || [];
   const extractions = p.extractions || [];
   const enrichment = p.enrichment || [];
+  const observations = p.observations || [];
   return (
     <TabbedPanel title="Sources & provenance" subtitle="Where every fact on this page came from." tabs={[
       ["identifiers", "Identifiers", identifiers.length, () => (
@@ -1477,6 +1505,16 @@ function PersonSources({ p }) {
             <td>{humanize(x.linkedin_association) || "—"}<div className="secondary-text truncate">{x.linkedin_url}</div></td>
             <td>{humanize(x.method)}</td><td className="secondary-text">{x.evidence}</td>
             <td>{x.source_url ? <a className="link-button" href={x.source_url} {...EXT}>Page ↗</a> : "—"}</td>
+          </tr>
+        ))} />
+      )],
+      ["discovery", "Discovery", observations.length, () => (
+        <SimpleTable head={["Provider", "Evidence", "Event date", "Observed"]} rows={observations.map((o) => (
+          <tr key={o.observation_id}>
+            <td>{humanize(o.provider)}</td>
+            <td>{o.original_url ? <a className="link-button" href={o.original_url} {...EXT}>{humanize(o.event_type)} ↗</a>
+              : humanize(o.event_type)}</td>
+            <td>{fmtDate(o.event_at)}</td><td>{fmtDate(o.discovered_at)}</td>
           </tr>
         ))} />
       )],

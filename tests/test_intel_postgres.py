@@ -74,7 +74,7 @@ def test_postgres_schema_is_isolated_and_migrations_idempotent(pg_intel):
 
 
 def test_postgres_end_to_end_crawl_enrich_score_mandate(pg_intel):
-    from intel import enrichment, entities, jobs, mandates, scoring, website, workspaces
+    from intel import enrichment, entities, jobs, mandates, queries, scoring, website, workspaces
 
     enrichment.set_provider_override(enrichment.MockEnrichmentProvider(profiles()))
     website.set_fetcher_override(FakeFetcher())
@@ -93,6 +93,9 @@ def test_postgres_end_to_end_crawl_enrich_score_mandate(pg_intel):
     mandates.evaluate_and_store(pg_intel, ws["workspace_id"], mandate["mandate_id"], [company_id])
     evaluation = mandates.latest_evaluation(pg_intel, ws["workspace_id"], mandate["mandate_id"], company_id)
     assert evaluation["eligibility"] in {"eligible", "needs_more_information", "ineligible"}
+    rank_options = {"workspace_id": ws["workspace_id"], "mandate_id": mandate["mandate_id"], "sort": "thesis_fit"}
+    assert queries.rank_companies(pg_intel, **rank_options)["rows"][0]["thesis_fit"] == evaluation["thesis_fit"]
+    assert len(queries.rank_people(pg_intel, **rank_options)["rows"]) > 0
     pg_intel.commit()
 
 

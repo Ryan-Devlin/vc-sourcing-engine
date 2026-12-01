@@ -33,6 +33,7 @@ import socket
 import ssl
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 from urllib.parse import urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
@@ -156,15 +157,20 @@ class SafeFetcher:
     (not re-resolved), so a DNS answer cannot change between check and use.
     """
 
-    def __init__(self, *, timeout: float = 12.0, max_bytes: int = MAX_BYTES, delay_seconds: float = 1.0):
+    def __init__(self, *, timeout: float = 12.0, max_bytes: int = MAX_BYTES, delay_seconds: float = 1.0,
+                 extra_content_types: tuple[str, ...] = (), https_only: bool = False):
         self.timeout = timeout
         self.max_bytes = max_bytes
         self.delay_seconds = delay_seconds
+        self.extra_content_types = extra_content_types
+        self.https_only = https_only
 
     def fetch(self, url: str) -> FetchResult:
         current = url
         for _ in range(MAX_REDIRECTS + 1):
             try:
+                if self.https_only and urlsplit(current).scheme != "https":
+                    raise UnsafeURLError("Discovery feeds require HTTPS")
                 host, port, ip = validate_url(current)
             except UnsafeURLError as exc:
                 return FetchResult(url=url, final_url=current, error=f"unsafe_url: {exc}")
@@ -176,7 +182,8 @@ class SafeFetcher:
                 conn.request("GET", path, headers={
                     "Host": host if port in (80, 443) else f"{host}:{port}",
                     "User-Agent": USER_AGENT,
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.5",
+                    "Accept": ",".join((*self.extra_content_types,
+                                       "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.5")),
                     "Accept-Encoding": "identity",
                 })
                 response = conn.getresponse()
@@ -191,7 +198,8 @@ class SafeFetcher:
                 body = response.read(self.max_bytes + 1)
                 if len(body) > self.max_bytes:
                     return FetchResult(url=url, final_url=current, status=response.status, content_type=content_type, error="too_large")
-                if not any(kind in content_type for kind in ("html", "xml", "text/plain")):
+                if not (any(kind in content_type for kind in ("html", "xml", "text/plain"))
+                        or content_type.split(";", 1)[0].strip() in self.extra_content_types):
                     return FetchResult(url=url, final_url=current, status=response.status, content_type=content_type, error="non_html")
                 charset = "utf-8"
                 match = re.search(r"charset=([\w\-]+)", content_type)
@@ -878,10 +886,14 @@ def crawl_priority(conn, company: dict[str, Any], config: dict[str, Any] | None 
     facts = company.get("facts") or loads(company.get("facts_json"), {})
     legacy = (facts.get("legacy_screening") or {}).get("fit_score")
     mandate_rows = conn.execute(
-        "SELECT eligibility, thesis_fit FROM mandate_evaluations WHERE entity_type='company' AND entity_id=? AND is_latest=1",
+        "SELECT me.eligibility,me.thesis_fit FROM mandate_evaluations me JOIN mandates m ON m.mandate_id=me.mandate_id "
+        "JOIN mandate_versions v ON v.mandate_id=m.mandate_id AND v.version=m.current_version "
+        "WHERE me.entity_type='company' AND me.entity_id=? AND me.is_latest=1 AND m.active=1 AND m.archived=0 "
+        "AND me.mandate_version_id=v.mandate_version_id",
         (company["company_id"],),
     ).fetchall()
-    fits = [float(r["thesis_fit"]) for r in mandate_rows if r["thesis_fit"] is not None]
+    fits = [float(r["thesis_fit"]) for r in mandate_rows
+            if r["thesis_fit"] is not None and r["eligibility"] != "ineligible"]
     if fits:
         relevance = max(fits) / 100.0
     elif legacy is not None:
@@ -931,9 +943,14 @@ def select_crawl_candidates(conn, *, limit: int = 50, seed: str | None = None) -
     liked.
     """
     config = settings.get(conn, "deep_crawl")
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=float(config["refresh_days"]))).isoformat().replace("+00:00", "Z")
     rows = conn.execute(
-        "SELECT * FROM companies WHERE status='active' AND primary_domain<>'' ORDER BY created_at DESC LIMIT ?",
-        (max(limit * 20, 200),),
+        "SELECT c.* FROM companies c LEFT JOIN website_crawls last ON last.crawl_id=("
+        "SELECT w.crawl_id FROM website_crawls w WHERE w.company_id=c.company_id ORDER BY w.created_at DESC LIMIT 1) "
+        "WHERE c.status='active' AND c.primary_domain<>'' AND (last.crawl_id IS NULL OR "
+        "(last.status NOT IN ('running','queued') AND COALESCE(NULLIF(last.finished_at,''),last.created_at)<?)) "
+        "ORDER BY c.created_at DESC LIMIT ?",
+        (cutoff, max(limit * 20, 200)),
     ).fetchall()
     above: list[dict[str, Any]] = []
     below: list[dict[str, Any]] = []

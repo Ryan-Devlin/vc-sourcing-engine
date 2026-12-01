@@ -81,10 +81,12 @@ def _leaf(entity_type: str, node: dict[str, Any], ctx: dict[str, Any]) -> tuple[
         return (f"EXISTS (SELECT 1 FROM signals s WHERE s.entity_type=? AND s.entity_id={alias}.{pk} AND s.active=1 "
                 f"AND s.event_at>=?)", [entity_type, value])
     if field == "discovery_source":
-        if entity_type == "company":
-            return ("EXISTS (SELECT 1 FROM discovery_observations o WHERE o.entity_type='company' AND "
-                    "o.entity_id=c.company_id AND o.provider=?)", [value])
-        return ("EXISTS (SELECT 1 FROM person_identifiers i WHERE i.person_id=p.person_id AND i.source=?)", [value])
+        observed = (f"EXISTS (SELECT 1 FROM discovery_observations o WHERE o.entity_type=? AND "
+                    f"o.entity_id={alias}.{pk} AND o.provider=?)")
+        if entity_type == "person":
+            return (f"({observed} OR EXISTS (SELECT 1 FROM person_identifiers i "
+                    "WHERE i.person_id=p.person_id AND i.source=?))", [entity_type, value, value])
+        return observed, [entity_type, value]
     if field == "verdict":
         return (f"EXISTS (SELECT 1 FROM investor_evaluations e WHERE e.workspace_id=? AND e.entity_type=? AND "
                 f"e.entity_id={alias}.{pk} AND e.verdict=?)", [ws, entity_type, value])
@@ -97,14 +99,14 @@ def _leaf(entity_type: str, node: dict[str, Any], ctx: dict[str, Any]) -> tuple[
                 f"WHERE cl.workspace_id=? AND ci.collection_id=? AND ci.entity_type=? AND ci.entity_id={alias}.{pk})",
                 [ws, value, entity_type])
     if entity_type == "company" and field in {"thesis_fit", "eligibility", "composite"}:
-        mandate_id = ctx.get("mandate_id")
-        if not mandate_id:
-            return "1=1", []
+        version_id = ctx.get("mandate_version_id")
+        if not version_id:
+            return "1=0", []
         column = {"thesis_fit": "me.thesis_fit", "eligibility": "me.eligibility", "composite": "me.composite"}[field]
         inner, params = _cmp_sql(column, cmp, value)
-        return (f"EXISTS (SELECT 1 FROM mandate_evaluations me WHERE me.workspace_id=? AND me.mandate_id=? AND "
+        return (f"EXISTS (SELECT 1 FROM mandate_evaluations me WHERE me.workspace_id=? AND me.mandate_id=? AND me.mandate_version_id=? AND "
                 f"me.entity_type='company' AND me.entity_id=c.company_id AND me.is_latest=1 AND {inner})",
-                [ws, mandate_id, *params])
+                [ws, ctx["mandate_id"], version_id, *params])
     if entity_type == "company" and field == "funding_status":
         sql = "EXISTS (SELECT 1 FROM funding_events f WHERE f.company_id=c.company_id)"
         return (sql if value == "funded" else f"NOT {sql}"), []
@@ -164,31 +166,45 @@ def _order(column: str, direction: str) -> str:
     return f"CASE WHEN {column} IS NULL THEN 1 ELSE 0 END, {column} {direction}"
 
 
+def _rank_version(conn, workspace_id: str, mandate_id: str) -> str:
+    if not mandate_id:
+        return ""
+    row = conn.execute(
+        "SELECT v.mandate_version_id FROM mandates m JOIN mandate_versions v "
+        "ON v.mandate_id=m.mandate_id AND v.version=m.current_version "
+        "WHERE m.workspace_id=? AND m.mandate_id=? AND m.active=1 AND m.archived=0",
+        (workspace_id, mandate_id),
+    ).fetchone()
+    return row["mandate_version_id"] if row else ""
+
+
 def rank_companies(conn, *, workspace_id: str, filters: dict | None = None, sort: str = "quality",
                    direction: str = "desc", mandate_id: str = "", limit: int = 50, offset: int = 0) -> dict[str, Any]:
-    ctx = {"workspace_id": workspace_id, "mandate_id": mandate_id}
+    version_id = _rank_version(conn, workspace_id, mandate_id)
+    ctx = {"workspace_id": workspace_id, "mandate_id": mandate_id, "mandate_version_id": version_id}
     where, params = compile_filter("company", filters, ctx)
     limit = max(1, min(MAX_PAGE, int(limit)))
     join = ""
     join_params: list[Any] = []
     select_extra = ", NULL AS thesis_fit, NULL AS eligibility, NULL AS composite"
-    if mandate_id:
+    if version_id:
         join = ("LEFT JOIN mandate_evaluations me ON me.entity_type='company' AND me.entity_id=c.company_id AND "
-                "me.mandate_id=? AND me.workspace_id=? AND me.is_latest=1")
-        join_params = [mandate_id, workspace_id]
+                "me.mandate_id=? AND me.mandate_version_id=? AND me.workspace_id=? AND me.is_latest=1")
+        join_params = [mandate_id, version_id, workspace_id]
         select_extra = ", me.thesis_fit, me.eligibility, me.composite"
-    if sort in {"thesis_fit", "composite"} and mandate_id:
-        order_col = f"me.{sort}"
+    if sort in {"thesis_fit", "composite"} and version_id:
+        order = ("CASE me.eligibility WHEN 'eligible' THEN 0 WHEN 'needs_more_information' THEN 1 "
+                 f"WHEN 'ineligible' THEN 2 ELSE 3 END, {_order(f'me.{sort}', direction)}")
     else:
-        order_col = COMPANY_SORTS.get(sort, "c.quality_score")
-    total = conn.execute(f"SELECT count(*) AS n FROM companies c {join} WHERE c.status='active' AND {where}",
-                         (*join_params, *params)).fetchone()["n"]
+        order = _order(COMPANY_SORTS.get(sort, "c.quality_score"), direction)
+    total = conn.execute(f"SELECT count(*) AS n FROM companies c WHERE c.status='active' AND {where}",
+                         params).fetchone()["n"]
     rows = conn.execute(
         f"SELECT c.company_id, c.name, c.primary_domain, SUBSTR(c.description, 1, 280) AS description, c.hq_city, "
         f"c.quality_score, c.quality_state, c.temperature_score, "
         f"c.temperature_state, c.team_score, c.data_confidence, c.sector, c.sectors_json, c.hq_country, c.funding_stage, "
         f"c.product_maturity, c.first_observed_at, c.last_enriched_at, c.created_at{select_extra} FROM companies c {join} "
-        f"WHERE c.status='active' AND {where} ORDER BY {_order(order_col, direction)}, c.company_id LIMIT ? OFFSET ?",
+        f"WHERE c.status='active' AND {where} ORDER BY {order}, c.company_id LIMIT ? OFFSET ?",
         (*join_params, *params, limit, int(offset))).fetchall()
     items = []
     for row in rows:
@@ -207,11 +223,12 @@ def rank_companies(conn, *, workspace_id: str, filters: dict | None = None, sort
 
 def rank_people(conn, *, workspace_id: str, filters: dict | None = None, sort: str = "quality", direction: str = "desc",
                 mandate_id: str = "", limit: int = 50, offset: int = 0) -> dict[str, Any]:
-    ctx = {"workspace_id": workspace_id, "mandate_id": mandate_id}
+    version_id = _rank_version(conn, workspace_id, mandate_id)
+    ctx = {"workspace_id": workspace_id, "mandate_version_id": version_id}
     where, params = compile_filter("person", filters, ctx)
     limit = max(1, min(MAX_PAGE, int(limit)))
     order = _order(PERSON_SORTS.get(sort, "p.quality_score"), direction)
-    if sort == "thesis_fit" and mandate_id:
+    if sort == "thesis_fit" and version_id:
         order = ("CASE WHEN tf.fit IS NULL THEN 1 ELSE 0 END, tf.fit " + ("ASC" if direction == "asc" else "DESC"))
     elif sort == "recent_activity":
         order = "CASE WHEN la.latest IS NULL THEN 1 ELSE 0 END, la.latest DESC"
@@ -221,12 +238,12 @@ def rank_people(conn, *, workspace_id: str, filters: dict | None = None, sort: s
         f"p.temperature_score, p.temperature_state, p.data_confidence, p.data_completeness, p.created_at, "
         f"tf.fit AS thesis_fit, la.latest AS latest_signal_at FROM people p "
         f"LEFT JOIN (SELECT cp.person_id, MAX(me.thesis_fit) AS fit FROM company_people cp JOIN mandate_evaluations me "
-        f"ON me.entity_type='company' AND me.entity_id=cp.company_id AND me.mandate_id=? AND me.workspace_id=? AND "
-        f"me.is_latest=1 GROUP BY cp.person_id) tf ON tf.person_id=p.person_id "
+        f"ON me.entity_type='company' AND me.entity_id=cp.company_id AND me.mandate_id=? AND me.mandate_version_id=? AND me.workspace_id=? AND "
+        f"me.is_latest=1 AND me.eligibility<>'ineligible' GROUP BY cp.person_id) tf ON tf.person_id=p.person_id "
         f"LEFT JOIN (SELECT entity_id, MAX(CASE WHEN event_at<>'' THEN event_at ELSE detected_at END) AS latest FROM signals "
         f"WHERE entity_type='person' AND active=1 AND category='founder_temperature' GROUP BY entity_id) la ON la.entity_id=p.person_id "
         f"WHERE p.status='active' AND {where} ORDER BY {order}, p.person_id LIMIT ? OFFSET ?",
-        (mandate_id, workspace_id, *params, limit, int(offset))).fetchall()
+        (mandate_id, version_id, workspace_id, *params, limit, int(offset))).fetchall()
     items = []
     for row in rows:
         item = dict(row)
@@ -251,9 +268,12 @@ def rank_people(conn, *, workspace_id: str, filters: dict | None = None, sort: s
             "SELECT verdict FROM investor_evaluations WHERE workspace_id=? AND entity_type='person' AND entity_id=? "
             "ORDER BY updated_at DESC LIMIT 1", (workspace_id, item["person_id"])).fetchone()
         item["evaluation_status"] = evaluation["verdict"] if evaluation else ""
-        source = conn.execute("SELECT source FROM person_identifiers WHERE person_id=? ORDER BY created_at LIMIT 1",
-                              (item["person_id"],)).fetchone()
-        item["discovery_source"] = source["source"] if source else ""
+        source = conn.execute("SELECT provider FROM discovery_observations WHERE entity_type='person' AND entity_id=? "
+                              "ORDER BY discovered_at LIMIT 1", (item["person_id"],)).fetchone()
+        if not source:
+            source = conn.execute("SELECT source AS provider FROM person_identifiers WHERE person_id=? "
+                                  "ORDER BY created_at LIMIT 1", (item["person_id"],)).fetchone()
+        item["discovery_source"] = source["provider"] if source else ""
         items.append(item)
     return {"total": int(total), "limit": limit, "offset": int(offset), "rows": items}
 
@@ -306,6 +326,10 @@ def person_detail(conn, person_id: str) -> dict[str, Any]:
         "ORDER BY detected_at DESC", (person_id,))]
     for event in person["career_events"]:
         event.pop("detail_json", None)
+    person["observations"] = [dict(r) for r in conn.execute(
+        "SELECT observation_id,provider,event_type,event_at,discovered_at,original_url FROM discovery_observations "
+        "WHERE entity_type='person' AND entity_id=? ORDER BY discovered_at DESC LIMIT 30", (person_id,),
+    )]
     person["signals"] = signals.list_signals(conn, "person", person_id)
     return person
 

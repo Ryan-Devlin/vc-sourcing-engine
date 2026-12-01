@@ -530,6 +530,28 @@ def get_person(conn, person_id: str) -> dict[str, Any] | None:
     return data
 
 
+def add_publication(conn, person_id: str, *, title: str, venue: str = "", year: str = "",
+                    doi: str = "", url: str = "", source: str = "") -> str:
+    doi = doi.strip().lower()
+    existing = conn.execute(
+        "SELECT publication_id,doi FROM publications WHERE person_id=? AND "
+        "((doi<>'' AND doi=?) OR (LOWER(title)=? AND (doi='' OR ?=''))) LIMIT 1",
+        (person_id, doi, title.lower(), doi),
+    ).fetchone()
+    if existing:
+        if doi and not existing["doi"]:
+            conn.execute("UPDATE publications SET doi=?, url=? WHERE publication_id=?",
+                         (doi, url, existing["publication_id"]))
+        return existing["publication_id"]
+    publication_id = stable_id("pub", person_id, doi or title.lower())
+    conn.execute(
+        "INSERT INTO publications(publication_id,person_id,title,venue,year,doi,url,source,created_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(publication_id) DO NOTHING",
+        (publication_id, person_id, title, venue, year, doi, url, source, utc_now()),
+    )
+    return publication_id
+
+
 def team_for_company(conn, company_id: str) -> list[dict[str, Any]]:
     rows = conn.execute(
         "SELECT cp.*, p.full_name, p.headline, p.linkedin_url, p.quality_score, p.quality_state, "
