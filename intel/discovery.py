@@ -57,9 +57,10 @@ class Observation:
     funding: dict[str, Any] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     subject_type: str = ""
+    infer_domain: bool = True
 
     def normalized_domain(self) -> str:
-        if self.subject_type == "person" and not self.domain:
+        if not self.domain and (self.subject_type == "person" or not self.infer_domain):
             return ""
         return normalize_domain(self.domain or self.original_url)
 
@@ -150,8 +151,16 @@ def ingest_observation(conn, obs: Observation) -> dict[str, Any]:
             )
         elif domain:
             company_id = entities.resolve_company(conn, domain=domain)
-            if company_id and obs.company_fields:
-                entities.update_company_fields(conn, company_id, obs.company_fields)
+            if company_id:
+                if obs.company_fields:
+                    entities.update_company_fields(conn, company_id, obs.company_fields)
+                for scheme, value in obs.company_identifiers.items():
+                    if value:
+                        conn.execute(
+                            "INSERT INTO company_identifiers(scheme,value,company_id,source,created_at) VALUES (?,?,?,?,?) "
+                            "ON CONFLICT(scheme,value) DO NOTHING",
+                            (scheme, str(value).strip().lower(), company_id, obs.provenance, now),
+                        )
         for event_type, event_at in obs.domain_events:
             if domain:
                 entities.record_domain_event(
@@ -187,18 +196,25 @@ def ingest_observation(conn, obs: Observation) -> dict[str, Any]:
                 )
         if company_id and obs.funding:
             f = obs.funding
+            if f.get("external_id"):
+                funding_id = stable_id("fund", company_id, obs.provider, f["external_id"])
+                conflict = ("DO UPDATE SET round_type=excluded.round_type,amount_usd=excluded.amount_usd,"
+                            "announced_on=excluded.announced_on,investors_json=excluded.investors_json,"
+                            "source_url=excluded.source_url,observation_id=excluded.observation_id")
+            else:
+                funding_id = stable_id("fund", company_id, str(f.get("announced_on", ""))[:10],
+                                       f.get("amount_usd") or f.get("round_type", ""))
+                conflict = "DO NOTHING"
             conn.execute(
                 "INSERT INTO funding_events(funding_id,company_id,round_type,amount_usd,announced_on,investors_json,"
                 "institutional,source,source_url,observation_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(funding_id) DO NOTHING",
-                # Keyed on what the round *is* (company, date, amount), not on
-                # who reported it, so two sources describing one round store
-                # one row.
-                (stable_id("fund", company_id, str(f.get("announced_on", ""))[:10], f.get("amount_usd") or f.get("round_type", "")),
+                f"ON CONFLICT(funding_id) {conflict}",
+                (funding_id,
                  company_id, f.get("round_type", ""), f.get("amount_usd"), f.get("announced_on", ""),
                  dumps(f.get("investors", [])), int(bool(f.get("institutional"))), obs.provider,
                  f.get("source_url", obs.original_url), observation_id, now),
             )
+            conn.execute("UPDATE companies SET updated_at=? WHERE company_id=?", (now, company_id))
         if len(person_ids) == 1 and (obs.subject_type == "person" or not company_id):
             entity_type, entity_id = "person", person_ids[0]
             conn.execute("UPDATE people SET updated_at=? WHERE person_id=?", (now, entity_id))
@@ -260,7 +276,7 @@ def get_provider(name: str) -> DiscoveryProvider:
 
 
 def _load_builtin_providers() -> None:
-    from .providers import external, legacy, public  # noqa: F401 (registers on first import)
+    from .providers import crunchbase, external, legacy, public  # noqa: F401 (registers on first import)
 
 
 def provider_status(conn) -> list[dict[str, Any]]:
@@ -303,19 +319,23 @@ def run_provider(conn, name: str, *, limit: int = 500) -> dict[str, Any]:
     if state and not state["enabled"]:
         return {"provider": name, "status": "disabled"}
     interval = getattr(provider, "interval_hours", None)
-    if interval:
+    daily_budget = getattr(provider, "daily_budget", False)
+    if interval and not daily_budget:
         last = conn.execute("SELECT started_at FROM provider_runs WHERE provider=? ORDER BY started_at DESC LIMIT 1",
                             (name,)).fetchone()
         age = age_days(last["started_at"]) if last else None
         if age is not None and age * 24 < interval / 2:
             return {"provider": name, "status": "cooldown"}
     watermark = state["watermark"] if state else ""
-    run_id = new_id("prun")
-    conn.execute(
-        "INSERT INTO provider_runs(run_id,provider,status,watermark_before,started_at) VALUES (?,?,?,?,?)",
-        (run_id, name, "running", watermark, utc_now()),
-    )
+    started = utc_now()
+    run_id = stable_id("prun", name, started[:10]) if daily_budget else new_id("prun")
+    reserved = conn.execute(
+        "INSERT INTO provider_runs(run_id,provider,status,watermark_before,started_at) VALUES (?,?,?,?,?) "
+        "ON CONFLICT(run_id) DO NOTHING", (run_id, name, "running", watermark, started),
+    ).rowcount
     conn.commit()
+    if not reserved:
+        return {"provider": name, "status": "cooldown"}
     try:
         observations, new_watermark = provider.fetch(watermark, limit)
         totals = ingest_observations(conn, observations)

@@ -69,3 +69,26 @@ def test_form_d_domain_resolution_stays_blank_without_api_key(monkeypatch):
         "accession": "0000000000-26-000001",
         "company_name": "Example Robotics Inc",
     }]) == {}
+
+
+def test_nested_edgar_flags_on_funds_and_young_issuers():
+    import xml.etree.ElementTree as ET
+
+    from form_d import _filing_flags, startup_filing_rejection
+
+    form = ET.fromstring("""
+        <edgarSubmission><primaryIssuer><yearOfInc>
+          <withinFiveYears>true</withinFiveYears><yearWithinFiveYears>2025</yearWithinFiveYears>
+        </yearOfInc></primaryIssuer><typesOfSecuritiesOffered>
+          <isPooledInvestmentFundType>true</isPooledInvestmentFundType>
+        </typesOfSecuritiesOffered></edgarSubmission>
+    """)
+    flags = _filing_flags(form)
+    assert flags["issuer_year"] == "2025" and flags["within_five_years"]
+    row = {**flags, "cik": "0009990001", "company_name": "Synthetic Issuer Inc", "entity_type": "Corporation",
+           "industry": "Technology", "filing_date": "2026-11-01", "offering_amount": 2_000_000}
+    assert startup_filing_rejection(row) == "pooled_or_investment_fund"
+    row["pooled_fund"] = False
+    assert startup_filing_rejection(row) == ""
+    assert startup_filing_rejection({**row, "amendment": True}) == "amendment_or_business_combination"
+    assert startup_filing_rejection({**row, "issuer_year": "2010"}) == "issuer_older_than_five_years"

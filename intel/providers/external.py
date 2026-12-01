@@ -32,17 +32,11 @@ class _CredentialedProvider:
         raise NotImplementedError(f"{self.name} adapter not implemented")
 
 
-class CrunchbaseProvider(_CredentialedProvider):
-    name = "crunchbase"
-    description = "Licensed company and funding data (Crunchbase Enterprise API or equivalent)."
-    required_env = ("CRUNCHBASE_API_KEY",)
-
-
 class ResearchDatabaseProvider(_CredentialedProvider):
     name = "research_databases"
     description = "Research commercialisation signals (OpenAlex / ORCID / patents) for known people."
     required_env = ("INTEL_RESEARCH_PROVIDER",)
 
 
-for _cls in (CrunchbaseProvider, ResearchDatabaseProvider):
+for _cls in (ResearchDatabaseProvider,):
     register_provider(_cls.name, _cls)

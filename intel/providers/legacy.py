@@ -250,7 +250,7 @@ def rdap_observations(domains: list[str]) -> list[Observation]:
 
 class FormDProvider:
     name = "sec_form_d"
-    description = "SEC Form D filings already ingested by form_d.py (issuer, CIK, offering, domain if resolved)."
+    description = "SEC Form D offering notices screened for recent operating companies."
     required_env: tuple[str, ...] = ()
 
     def available(self) -> tuple[bool, str]:
@@ -268,6 +268,7 @@ class FormDProvider:
 
     def fetch(self, watermark: str, limit: int) -> tuple[list[Observation], str]:
         import classification_store
+        from form_d import startup_filing_facts, startup_filing_rejection
 
         moment, last = _split_watermark(watermark)
         conn = classification_store.connect_store(classification_store.CLASSIFICATION_DB, read_only=True)
@@ -282,17 +283,20 @@ class FormDProvider:
         new_watermark = watermark
         for row in rows:
             new_watermark = f"{row['updated_at']}|{row['accession']}"
+            if startup_filing_rejection(startup_filing_facts(row)):
+                continue
             domain = normalize_domain(row.get("domain", ""))
-            amount = int(row.get("amount_sold") or 0) or int(row.get("offering_amount") or 0) or None
+            amount = int(row.get("amount_sold") or 0) or None
             fields: dict[str, Any] = {"facts": {"form_d_industry": row.get("industry", ""),
                                                 "form_d_entity_type": row.get("entity_type", "")}}
-            if row.get("issuer_year"):
+            if str(row.get("issuer_year") or "")[:4].isdigit():
                 fields["founded_on"] = str(row["issuer_year"])[:4]
             if amount:
                 fields["facts"]["form_d_amount_usd"] = amount
             events = [("platform_discovered", row.get("created_at", ""))] if domain else []
             observations.append(Observation(
-                provider=self.name, external_id=str(row["accession"]), domain=domain,
+                provider=self.name, external_id=f"{row['accession']}:{domain}" if domain else str(row["accession"]),
+                domain=domain, infer_domain=False,
                 original_url=row.get("filing_url", ""), event_type="funding_disclosed",
                 event_at=row.get("filing_date", ""), discovered_at=row.get("created_at", ""), confidence=0.95,
                 company_name=row.get("company_name", ""), company_identifiers={"cik": str(row.get("cik", ""))},

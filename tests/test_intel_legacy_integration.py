@@ -142,6 +142,43 @@ def test_form_d_bridge_creates_company_by_cik_with_funding(legacy_stores):
     assert entities.get_company(conn, company_id)["founded_on"] == "2025"
 
 
+def test_form_d_only_imports_startup_notices_and_attaches_late_domains(legacy_stores):
+    import form_d
+    from intel import queries
+
+    conn = legacy_stores["intel"]
+    with classification_store.connect_store(legacy_stores["classifications"]) as store:
+        form_d._schema(store)
+        for acc, cik, name, raw in (
+            ("startup", "9990001", "Orchard Robotics Synthetic Inc", "{}"),
+            ("fund", "9990002", "Corporate Issuer Synthetic Inc", '{"pooled_fund":true}'),
+            ("spv", "9990003", "Synthetic Syndicate SPV LLC", "{}"),
+        ):
+            store.execute(
+                "INSERT INTO form_d_filings(accession,cik,company_name,filing_date,filing_url,industry,entity_type,"
+                "issuer_year,offering_amount,created_at,updated_at,raw_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (acc, cik, name, "2026-06-01", "https://www.sec.gov/synthetic", "Technology", "Corporation",
+                 "2025", 2_000_000, "2026-06-01", "2026-06-01", raw),
+            )
+        store.commit()
+    result = discovery.run_provider(conn, "sec_form_d")
+    assert result["created"] == 1 and result["watermark"].endswith("|startup")
+    cid = entities.resolve_company(conn, identifiers={"cik": "9990001"})
+    assert cid and not entities.resolve_company(conn, domain="sec.gov")
+    detail = queries.company_detail(conn, cid)
+    assert detail["primary_domain"] == ""
+    assert detail["funding"][0]["amount_usd"] is None
+    assert detail["funding"][0]["offering_amount_usd"] == 2_000_000
+    assert mandates.company_facts(conn, cid)["company.total_raised_usd"] is None
+    with classification_store.connect_store(legacy_stores["classifications"]) as store:
+        store.execute("UPDATE form_d_filings SET domain=?,updated_at=? WHERE accession='startup'",
+                      ("synthetic-orchard.ai", "2026-06-02"))
+        store.commit()
+    discovery.run_provider(conn, "sec_form_d")
+    detail = queries.company_detail(conn, cid)
+    assert detail["primary_domain"] == "synthetic-orchard.ai" and len(detail["funding"]) == 1
+
+
 def test_unavailable_providers_report_why_and_do_nothing(intel_conn):
     status = {p["provider"]: p for p in discovery.provider_status(intel_conn)}
     assert not status["crunchbase"]["available"] and "CRUNCHBASE_API_KEY" in status["crunchbase"]["unavailable_reason"]

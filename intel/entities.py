@@ -200,6 +200,16 @@ def upsert_company(conn, *, domain: str = "", name: str = "", identifiers: dict[
                   after={"domain": domain, "name": name, "provenance": provenance}, actor=actor)
     if domain:
         ensure_domain(conn, domain, company_id=company_id, is_primary=created)
+        if not created:
+            # A CIK-only issuer can acquire its first verified domain later.
+            # Promote it only if the domain is attached to this same entity.
+            promoted = conn.execute(
+                "UPDATE companies SET primary_domain=?,updated_at=? WHERE company_id=? AND primary_domain='' "
+                "AND EXISTS (SELECT 1 FROM domains WHERE domain=? AND company_id=?)",
+                (domain, now, company_id, domain, company_id),
+            ).rowcount
+            if promoted:
+                ensure_domain(conn, domain, company_id=company_id, is_primary=True)
     for scheme, value in (identifiers or {}).items():
         if value:
             conn.execute(

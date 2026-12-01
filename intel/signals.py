@@ -539,10 +539,15 @@ def detect_company_signals(conn, company_id: str) -> dict[str, Any]:
                  confidence=0.7, explanation=f"Founded {year}")
     for event in funding[:3]:
         if event["announced_on"]:
+            sec_notice = event["source"] == "sec_form_d"
+            label = "SEC Form D offering notice" if sec_notice else event["round_type"]
+            amount = event["amount_usd"]
+            amount_note = f" · ${amount:,} reported sold" if sec_notice and amount else ""
             emit("recent_funding", f"funding:{event['funding_id']}", event_at=event["announced_on"],
                  value={"round_type": event["round_type"], "amount_usd": event["amount_usd"], "source": event["source"]},
-                 confidence=0.9 if event["source"] == "sec_form_d" else 0.7, verification="verified" if event["source"] == "sec_form_d" else "extracted",
-                 explanation=f"{event['round_type']} {event['amount_usd'] or ''} on {event['announced_on'][:10]}")
+                 source=event["source"], confidence=(0.9 if amount else 0.55) if sec_notice else 0.7,
+                 verification="verified" if sec_notice else "extracted",
+                 explanation=f"{label}{amount_note} on {event['announced_on'][:10]}")
     if "careers" in page_kinds:
         emit("hiring_activity", f"careers:{_first_seen_kind(snapshots, 'careers')[:7]}",
              event_at=_first_seen_kind(snapshots, "careers") or company["last_enriched_at"], confidence=0.6,

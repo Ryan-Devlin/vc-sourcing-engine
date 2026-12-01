@@ -9,7 +9,9 @@ import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit
+
+from bs4 import BeautifulSoup
 
 from ..classify import classify_text
 from ..discovery import Observation, PersonRef, register_provider
@@ -283,5 +285,115 @@ class UniversityRosterProvider(ApprovedRosterProvider):
     required_env = ("INTEL_UNIVERSITY_SOURCES",)
 
 
-for _provider in (ShowHNProvider, CrossrefProvider, AcceleratorRosterProvider, UniversityRosterProvider):
+MIT_DELTA_V = {
+    "url": "https://entrepreneurship.mit.edu/accelerator/2026-delta-v/",
+    "card": ".fusion-text:has(> h1)", "name": "h1", "website": "a[href]", "description": "h3",
+}
+
+
+class UniversityPageProvider(ApprovedRosterProvider):
+    """Read venture cards on explicitly configured university publications."""
+
+    name = "university_venture_pages"
+    description = "Student venture domains and explicitly listed founders from official university cohort pages."
+    required_env = ()
+    interval_hours = 168
+    batch_limit = 32
+
+    def __init__(self, fetcher=None):
+        self.fetcher = fetcher or SafeFetcher(timeout=10, max_bytes=600_000, https_only=True)
+
+    @staticmethod
+    def _configs():
+        selected = loads(os.getenv("INTEL_UNIVERSITY_VENTURE_PAGES"), [MIT_DELTA_V])
+        return selected[:4] if isinstance(selected, list) else []
+
+    @staticmethod
+    def _university_host(url):
+        try:
+            parts = urlsplit(url)
+            host = parts.hostname or ""
+            if parts.scheme == "https" and parts.port in (None, 443) and not (parts.username or parts.password):
+                return host if host.endswith(".edu") else ""
+        except ValueError:
+            pass
+        return ""
+
+    def available(self):
+        if not as_bool(os.getenv("INTEL_UNIVERSITY_PAGES_ENABLED", "true")):
+            return False, "INTEL_UNIVERSITY_PAGES_ENABLED is false"
+        configs = self._configs()
+        valid = bool(configs) and all(
+            isinstance(cfg, dict) and isinstance(cfg.get("url"), str) and self._university_host(cfg["url"])
+            and all(isinstance(cfg.get(key), str) and 0 < len(cfg[key]) <= 160 for key in ("card", "name", "website"))
+            and all(isinstance(cfg.get(key, ""), str) and len(cfg.get(key, "")) <= 160
+                    for key in ("description", "founder"))
+            for cfg in configs
+        )
+        return bool(valid), "" if valid else "Use official HTTPS .edu pages and explicit venture card selectors"
+
+    def fetch(self, watermark, limit):
+        configs = self._configs()
+        state = loads(watermark, {}) if watermark.startswith("{") else {}
+        cursor = int(state.get("cursor", 0)) % len(configs)
+        cfg = configs[cursor]
+        url = cfg["url"]
+        if not RobotsPolicy(self.fetcher).allowed(url):
+            raise RuntimeError("University page is disallowed by robots.txt")
+        response = self.fetcher.fetch(url)
+        page_url = response.final_url or url
+        if not response.ok or self._university_host(page_url) != self._university_host(url):
+            raise RuntimeError(f"University page unavailable (HTTP {response.status})")
+        fingerprint = content_hash(response.text)
+        pages = state.get("pages", {})
+        previous = pages.get(url, {})
+        offset = int(previous.get("offset", 0)) if previous.get("hash") == fingerprint else 0
+        next_cursor = (cursor + 1) % len(configs)
+        if previous.get("hash") == fingerprint and previous.get("finished"):
+            return [], dumps({"cursor": next_cursor, "pages": pages})
+        cap = max(1, min(limit, self.batch_limit))
+        cards = BeautifulSoup(response.text, "html.parser").select(cfg["card"], limit=100)
+        seen = set()
+        items = []
+        for card in cards[offset:offset + cap]:
+            heading = card.select_one(cfg["name"])
+            name = _text(heading.get_text(" ", strip=True), 160) if heading else ""
+            if not name:
+                continue
+            sites = {}
+            for link in card.select(cfg["website"], limit=12):
+                href = link.get("href", "")
+                if not href:
+                    continue
+                resolved, domain = _company_url(urljoin(page_url, href))
+                if domain and not domain.endswith(".edu") and not urlsplit(resolved).path.lower().endswith(".pdf"):
+                    sites[domain] = resolved
+            if len(sites) != 1:
+                continue
+            domain, website_url = sites.popitem()
+            if domain in seen:
+                continue
+            seen.add(domain)
+            description = card.select_one(cfg["description"]) if cfg.get("description") else None
+            row = {"startup_id": content_hash([url, domain])[:24], "source_url": page_url,
+                   "company_url": website_url, "company_name": name,
+                   "description": description.get_text(" ", strip=True) if description else ""}
+            items.extend(self._observations(row))
+            if cfg.get("founder"):
+                for founder in card.select(cfg["founder"], limit=4):
+                    link = founder if founder.name == "a" else founder.select_one("a[href]")
+                    founder_items = self._observations({
+                        **row, "founder_name": founder.get_text(" ", strip=True),
+                        "founder_linkedin": link.get("href", "") if link else "",
+                    })
+                    items.extend(obs for obs in founder_items if obs.subject_type == "person")
+        if not items and not offset:
+            raise ValueError("University page yielded no venture cards with explicit company websites")
+        next_offset = offset + cap
+        pages = {src["url"]: pages[src["url"]] for src in configs if src["url"] in pages}
+        pages[url] = {"hash": fingerprint, "offset": next_offset, "finished": next_offset >= len(cards)}
+        return items, dumps({"cursor": next_cursor, "pages": pages})
+
+
+for _provider in (ShowHNProvider, CrossrefProvider, AcceleratorRosterProvider, UniversityRosterProvider, UniversityPageProvider):
     register_provider(_provider.name, _provider)

@@ -284,12 +284,24 @@ def company_detail(conn, company_id: str) -> dict[str, Any]:
     company = entities.get_company(conn, company_id)
     if not company:
         raise LookupError("Company not found")
+    licensed = (company.get("facts") or {}).get("crunchbase_funding") or {}
+    company["funding_stage"] = company["funding_stage"] or licensed.get("funding_stage", "")
+    if company["total_raised_usd"] is None:
+        company["total_raised_usd"] = licensed.get("total_raised_usd")
     company["domains"] = [dict(r) for r in conn.execute("SELECT * FROM domains WHERE company_id=?", (company_id,))]
     company["identifiers"] = [dict(r) for r in conn.execute(
         "SELECT scheme, value, source FROM company_identifiers WHERE company_id=?", (company_id,))]
     company["team"] = entities.team_for_company(conn, company_id)
-    company["funding"] = [dict(r) for r in conn.execute(
-        "SELECT * FROM funding_events WHERE company_id=? ORDER BY announced_on DESC", (company_id,))]
+    company["funding"] = []
+    for row in conn.execute(
+        "SELECT f.*,o.payload_json FROM funding_events f LEFT JOIN discovery_observations o ON o.observation_id=f.observation_id "
+        "WHERE f.company_id=? ORDER BY f.announced_on DESC", (company_id,),
+    ):
+        funding = dict(row)
+        payload = loads(funding.pop("payload_json"), {})
+        if funding["source"] == "sec_form_d":
+            funding["offering_amount_usd"] = payload.get("offering_amount") or None
+        company["funding"].append(funding)
     company["observations"] = [{**dict(r), "payload": loads(r["payload_json"], {})} for r in conn.execute(
         "SELECT observation_id, provider, external_id, event_type, event_at, discovered_at, original_url, confidence, "
         "payload_json FROM discovery_observations WHERE entity_type='company' AND entity_id=? ORDER BY discovered_at",

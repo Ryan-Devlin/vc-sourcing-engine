@@ -516,10 +516,13 @@ const DISCOVERY_VIEWS = {
   company: [
     ["domains", "Known domains", { field: "domain", cmp: "exists" }],
     ["launches", "Show HN launches", { field: "discovery_source", value: "show_hn" }],
+    ["university", "University venture pages", { field: "discovery_source", value: "university_venture_pages" }],
+    ["formd", "Startup Form D notices", { field: "discovery_source", value: "sec_form_d" }],
   ],
   person: [
     ["stealth", "Stealth signals", { field: "signal", value: "entered_stealth" }],
     ["research", "Research leads", { field: "discovery_source", value: "crossref_research" }],
+    ["university", "University venture founders", { field: "discovery_source", value: "university_venture_pages" }],
     ["independent", "No company linked", { field: "has_company", value: false }],
   ],
 };
@@ -1381,9 +1384,12 @@ function FundingPanel({ funding }) {
         <ol className="timeline">
           {list.map((f, i) => {
             const investors = parseList(f.investors_json);
+            const secNotice = f.source === "sec_form_d";
             return (
               <li key={f.funding_id || i}>
-                <div className="timeline-title">{humanize(f.round_type) || "Round"}{f.amount_usd ? ` · ${money(f.amount_usd)}` : ""}</div>
+                <div className="timeline-title">{secNotice ? "Form D offering notice" : humanize(f.round_type) || "Round"}
+                  {f.amount_usd ? ` · ${money(f.amount_usd)}${secNotice ? " reported sold" : ""}` : ""}</div>
+                {secNotice && f.offering_amount_usd ? <div className="timeline-org">Offering size {money(f.offering_amount_usd)}</div> : null}
                 {investors.length > 0 && <div className="timeline-org">{investors.join(", ")}</div>}
                 <div className="timeline-when">
                   {f.announced_on ? fmtDate(f.announced_on) : "date unknown"}

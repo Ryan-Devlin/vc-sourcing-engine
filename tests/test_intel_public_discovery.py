@@ -92,6 +92,35 @@ def test_roster_links_named_founders_and_only_flags_disclosed_stealth(intel_conn
     assert len(entities.team_for_company(intel_conn, company["company_id"])) == 1
 
 
+def test_university_pages_read_structural_venture_cards_and_cache_unchanged_pages(intel_conn, monkeypatch):
+    url = "https://venture.synthetic.edu/cohort"
+    monkeypatch.setenv("INTEL_UNIVERSITY_VENTURE_PAGES", json.dumps([{
+        "url": url, "card": "article", "name": "h2", "website": ".site",
+        "description": ".summary", "founder": ".founder",
+    }]))
+    provider = public.UniversityPageProvider(_Fetcher({url: """
+      <a href="https://sponsor-example.net">Sponsor</a>
+      <article>
+        <h2>Orchard Synthetic</h2><p class="summary">Robotics warehouse automation</p>
+        <a class="site" href="https://synthetic-orchard.ai">Company website</a>
+        <a class="founder" href="https://www.linkedin.com/in/a-synthetic-founder">Avery Synthetic</a>
+      </article>
+      <article><h2>Ambiguous team</h2>
+        <a class="site" href="https://first-example.net">First website</a>
+        <a class="site" href="https://second-example.net">Second website</a>
+      </article>
+    """}))
+    assert provider.available()[0]
+    items, watermark = provider.fetch("", 30)
+    assert len(items) == 2 and {item.domain for item in items} == {"synthetic-orchard.ai"}
+    discovery.ingest_observations(intel_conn, items)
+    [row] = queries.rank_people(intel_conn, workspace_id="test",
+                               filters={"field": "discovery_source", "value": provider.name})["rows"]
+    assert row["full_name"] == "Avery Synthetic"
+    assert row["company"]["primary_domain"] == "synthetic-orchard.ai"
+    assert provider.fetch(watermark, 30)[0] == []
+
+
 def test_rankings_switch_versions_and_backfill_in_bounded_jobs(intel_conn):
     ws = workspaces.create_workspace(intel_conn, slug="synthetic", name="Synthetic")["workspace_id"]
     targets = {}

@@ -323,8 +323,14 @@ def company_facts(conn, company_id: str, *, team_aggregation: str = "top_plus_de
     quality = [m["quality_score"] for m in team if m["quality_score"] is not None]
     temps = [m["temperature_score"] for m in team if m["temperature_score"] is not None]
     raised = company["total_raised_usd"]
+    licensed = facts.get("crunchbase_funding") or {}
+    if raised is None:
+        raised = licensed.get("total_raised_usd")
     if raised is None and funding:
-        amounts = [int(f["amount_usd"]) for f in funding if f["amount_usd"]]
+        # SEC offering notices and licensed rounds can describe the same
+        # financing with different dates/amounts. Use one history for totals.
+        history = [f for f in funding if f["source"] == "crunchbase"] or funding
+        amounts = [int(f["amount_usd"]) for f in history if f["amount_usd"] is not None]
         raised = sum(amounts) if amounts else None
     return {
         "company.sectors": loads(company["sectors_json"], []) or None,
@@ -334,7 +340,7 @@ def company_facts(conn, company_id: str, *, team_aggregation: str = "top_plus_de
         "company.customer_types": loads(company["customer_types_json"], []) or None,
         "company.technology": loads(company["technology_json"], []) or None,
         "company.hq_country": company["hq_country"] or None,
-        "company.funding_stage": company["funding_stage"] or None,
+        "company.funding_stage": company["funding_stage"] or licensed.get("funding_stage") or None,
         "company.total_raised_usd": raised,
         "company.product_maturity": company["product_maturity"] or None,
         "company.founded_year": founded_year,

@@ -23,13 +23,15 @@ counted as duplicates rather than re-applied.
 | Provider | Source | State |
 |---|---|---|
 | `legacy_screening` | `classifications` (CertStream, .AI, .COM/.APP screening), plus CertStream `first_seen` and RDAP dates for the same domains | Live, read-only |
-| `sec_form_d` | `form_d_filings` (CIK, offering, issuer year, resolved domain) | Live, read-only |
+| `sec_form_d` | Startup candidates from EDGAR Form D via the legacy Form D table | Read-only bridge, screened for recent operating issuers |
 | `czds_delta` | Zone worker's daily added-domain files → `zone_first_seen` for **known** domains | On Railway the zone worker applies each day's file itself (`intel/zone_bridge.py`); this provider covers single-machine setups |
 | `legacy_founder_signals` | `founder_candidates` + verified OpenAlex/ORCID | Live, read-only |
 | `show_hn` | Official Hacker News Show HN API, external product/project domains only | On by default. One list and up to 24 item requests per six-hour window. |
 | `crossref_research` | Recent papers and authors with authenticated ORCID | Set `INTEL_CROSSREF_TOPICS`. One query per day and at most 24 author–paper observations. |
 | `accelerator_directories`, `university_directories` | Approved CSV rosters of companies and founders | Set one approved public HTTPS CSV URL per provider. Up to 100 source rows per day. |
-| `crunchbase`, `research_databases` | — | Registered extension points; report "unavailable" until credentialed **and** implemented |
+| `university_venture_pages` | Official .edu cohort pages with named venture cards | MIT delta v included. One page checked per weekly cycle. |
+| `crunchbase` | Licensed organization funding history | Off until the key, enable flag and domain shortlist are set. |
+| `research_databases` | — | Reserved for licensed research adapters |
 | `manual`, `csv_import` | UI/API | Push-style (`intel/providers/manual.py`) |
 
 Bridges never write to legacy stores and add nothing to the CertStream
@@ -59,6 +61,45 @@ These sources write compact, deduplicated observations to the intel store.
 Scoring applies the workspace's current mandate locally. Discovery makes
 zero Apify and LLM calls. Website follow-up uses the existing priority
 threshold, exploration slice and page budget.
+
+### University venture pages
+
+The worker starts with MIT's official delta v Demo Day cohort. It checks
+robots.txt, skips re-parsing unchanged HTML and takes company domains from
+links inside each named venture card. Founder data comes from explicitly
+configured founder elements. Disable the provider with
+`INTEL_UNIVERSITY_PAGES_ENABLED=false`. To replace the list, set
+`INTEL_UNIVERSITY_VENTURE_PAGES` to a JSON array of up to four objects with
+`url`, `card`, `name`, and `website` CSS selectors. The `description`
+and `founder` selectors are optional. Use official HTTPS .edu pages.
+
+### Startup Form D
+
+The startup bridge screens for recent incorporation and offering evidence.
+It excludes pooled funds, holding vehicles, SPVs, debt-only issuers,
+amendments and business combinations. Broad industry categories require
+corroborating website evidence. Filings with a verified company website can
+join the domain list. Other accepted issuers stay searchable by name and CIK.
+
+The company profile shows offering size and amount reported sold separately.
+These are filing disclosures. Round stage and institutional funding status
+require separate evidence. Domain resolution reuses an existing CIK match.
+Optional paid lookups require `FORM_D_PAID_DOMAIN_LOOKUP=true` and an
+Anthropic key, with one batch of up to ten screened issuers per UTC day.
+
+### Licensed Crunchbase funding history
+
+Set `CRUNCHBASE_API_KEY`, `INTEL_CRUNCHBASE_ENABLED=true` and
+`INTEL_CRUNCHBASE_DOMAINS` with up to 100 approved domains already in the
+platform. The key's plan must support organization search and the
+`raised_funding_rounds` card. Confirm the licence permits your intended use.
+
+The worker checks up to five due domains per UTC day with a 30-day refresh
+interval. A fresh match uses an exact website lookup and the organization
+card. An already matched organization needs only the card lookup. Ambiguous
+matches are skipped. The integration keeps a compact history of up to 100
+rounds per response, their disclosed USD amounts and investor names. The
+provider's rollup can supply a fallback total and stage for mandate scoring.
 
 ### Add a discovery provider
 
