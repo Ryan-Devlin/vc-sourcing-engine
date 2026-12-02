@@ -38,8 +38,9 @@ def handle_run_provider(conn, payload: dict, job: dict) -> dict:
 @jobs.register("deep_crawl")
 def handle_deep_crawl(conn, payload: dict, job: dict) -> dict:
     result = website.deep_crawl_company(conn, payload["company_id"], reason=payload.get("reason", "threshold"),
-                                        priority=float(payload.get("priority", 0)))
-    conn.commit()
+                                        priority=float(payload.get("priority", 0)), release_before_fetch=True)
+    if result["status"] in {"skipped", "failed"}:
+        return result
     config = settings.get(conn, "enrichment")
     roles = set(config["auto_enqueue_roles"])
     provider = enrichment.active_provider()
@@ -62,10 +63,11 @@ def handle_deep_crawl(conn, payload: dict, job: dict) -> dict:
 @jobs.register("enrich_person")
 def handle_enrich_person(conn, payload: dict, job: dict) -> dict:
     provider = enrichment.active_provider()
+    requested = payload.get("provider")
+    if requested and requested != provider.name:
+        return {"state": "queued", "retry_after_seconds": 3600, "reason": "Requested enrichment provider is inactive"}
     if isinstance(provider, enrichment.ApifyLinkedInProvider):
         result = enrichment.start_apify_batch(conn, provider, payload["person_id"], job["job_id"])
-    elif payload.get("provider") == "apify":
-        return {"state": "queued", "retry_after_seconds": 3600, "reason": "Apify disabled"}
     else:
         result = enrichment.run_enrichment(conn, payload["person_id"], provider=provider, job_id=job["job_id"])
     if result.get("retry_after_seconds"):
@@ -135,10 +137,19 @@ def handle_schedule_deep_crawls(conn, payload: dict, job: dict) -> dict:
 @jobs.register("refresh_enrichment")
 def handle_refresh_enrichment(conn, payload: dict, job: dict) -> dict:
     stale = enrichment.mark_stale(conn)
-    due = enrichment.due_for_refresh(conn, limit=int(payload.get("limit", 100)))
+    provider = enrichment.active_provider()
+    limit = enrichment.scheduled_refresh_limit(provider, int(payload.get("limit", 100)))
+    if not limit or not provider.status().enabled:
+        return {"stale_marked": stale, "refresh_requested": 0}
+    ok, reason = enrichment.budget_check(conn, provider, 1, include_concurrency=False)
+    if not ok:
+        return {"stale_marked": stale, "refresh_requested": 0, "reason": reason}
+    due = enrichment.due_for_refresh(conn, provider=provider.name, limit=limit)
+    requested = 0
     for person_id in due:
-        enrichment.request_enrichment(conn, person_id, reason="scheduled_refresh", force=True)
-    return {"stale_marked": stale, "refresh_requested": len(due)}
+        result = enrichment.request_enrichment(conn, person_id, reason="scheduled_refresh", force=True, provider=provider)
+        requested += int(bool(result.get("job_id")))
+    return {"stale_marked": stale, "refresh_requested": requested}
 
 
 @jobs.register("sweep_dirty")

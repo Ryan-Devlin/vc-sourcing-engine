@@ -789,4 +789,10 @@ MIGRATIONS: list[tuple[int, str, str]] = [
         CREATE INDEX IF NOT EXISTS idx_investor_evals_interest ON investor_evaluations(entity_type, entity_id, verdict);
         CREATE INDEX IF NOT EXISTS idx_llm_calls_provider_date ON llm_calls(provider, created_at);
     """),
+    (3, "index due profile refreshes and founder outreach", """
+        CREATE INDEX IF NOT EXISTS idx_person_enrichment_due_provider
+            ON person_enrichment(provider, next_refresh_at, person_id)
+            WHERE state IN ('successfully_enriched', 'partially_enriched', 'stale') AND next_refresh_at<>'';
+        CREATE INDEX IF NOT EXISTS idx_outreach_records_person ON outreach_records(person_id);
+    """),
 ]

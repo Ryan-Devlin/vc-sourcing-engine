@@ -51,7 +51,7 @@ TEST_DATABASE_URL=postgresql://… .venv/bin/python -m pytest tests/test_intel_p
 | `INTEL_RETAIN_*_DAYS` | 14/90/30/400/30 | Retention for jobs, dead jobs, provider runs, usage, failed LLM calls |
 | `INTEL_SCORE_FRESHNESS_STEP` | 5 | Points a time-only score change must move before it is recorded |
 | `INTEL_ENRICHMENT_PROVIDER` | unset → disabled | `apify` or `mock` |
-| `APIFY_*` | see PROVIDERS.md | Apify adapter with a $50 UTC monthly budget by default |
+| `APIFY_*` | see PROVIDERS.md | Apify adapter with a $50 UTC monthly budget and up to ten scheduled refreshes per day by default |
 | `INTEL_LLM_ENABLED`, `INTEL_LLM_MODEL`, `INTEL_LLM_DAILY_CALL_LIMIT` | false / `claude-opus-5-5` / 20 | Optional Claude tasks and their UTC daily request cap |
 | `INTEL_UNIVERSITY_PAGES_ENABLED`, `INTEL_UNIVERSITY_VENTURE_PAGES` | true / MIT and NYU rosters | Rotate across up to four official university venture pages |
 | `INTEL_ACCELERATOR_SOURCES`, `INTEL_UNIVERSITY_SOURCES`, `INTEL_CROSSREF_TOPICS` | unset | Enable approved accelerator or university CSV rosters and topic-based Crossref discovery |
@@ -95,6 +95,10 @@ Discovery source metrics follow the selected company cohort. Each company
 counts once per discovery provider. Shortlisted companies have a positive
 investor verdict and qualify under at least one current active mandate in
 the viewer's workspace.
+
+The crawl worker fetches pages outside the database write transaction and
+checks that the company still has the same domain before applying evidence.
+The crawler checks robots.txt for the homepage, sitemap, and redirect targets.
 
 - **Scheduler tick** (`pipeline.tick`, hourly keys): runs every available
   discovery provider, schedules deep crawls (threshold + exploration), daily

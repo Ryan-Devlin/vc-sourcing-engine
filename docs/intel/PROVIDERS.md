@@ -215,6 +215,7 @@ APIFY_PROFILE_BATCH_SIZE=10
 APIFY_MAX_CONCURRENT_RUNS=1
 APIFY_AUTO_ENRICH_FOUNDERS=false
 APIFY_DAILY_PROFILE_LIMIT=100
+APIFY_SCHEDULED_REFRESH_LIMIT=10
 APIFY_MONTHLY_BUDGET_USD=50
 APIFY_ESTIMATED_COST_PER_PROFILE_USD=0.01
 APIFY_MAPPING_VALIDATED=false          # set true only after checking real output
@@ -228,6 +229,12 @@ the estimated cost at submission, sets a per-run charge cap, and replaces
 the estimate with the reported charge after completion. The UTC monthly
 limit defaults to $50 and covers Sourcing's recorded runs. Set it to zero
 to pause paid submissions.
+
+The daily scheduler queues up to ten due Apify profiles by default. A
+founder already tracked through a collection, investor review, or outreach
+gets priority. Refreshes use the active provider's own records. Set
+`APIFY_SCHEDULED_REFRESH_LIMIT=0` to pause automatic refreshes. Manual
+enrichment shares the existing daily and monthly provider caps.
 
 Start with **Enrich profile** on a few approved founders with known URLs.
 With `APIFY_MAPPING_VALIDATED=false` the worker saves normalized snapshots in

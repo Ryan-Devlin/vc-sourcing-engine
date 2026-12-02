@@ -445,7 +445,7 @@ def usage_window(conn, provider: str, since: str) -> dict[str, float]:
     return {"units": float(row["units"]), "cost_usd": float(row["cost"])}
 
 
-def budget_check(conn, provider: PersonEnrichmentProvider, count: int) -> tuple[bool, str]:
+def budget_check(conn, provider: PersonEnrichmentProvider, count: int, *, include_concurrency: bool = True) -> tuple[bool, str]:
     now = datetime.now(timezone.utc)
     day_start = now.strftime("%Y-%m-%dT00:00:00")
     month_start = now.strftime("%Y-%m-01T00:00:00")
@@ -460,7 +460,7 @@ def budget_check(conn, provider: PersonEnrichmentProvider, count: int) -> tuple[
         if monthly == 0 or spent + provider.estimate_cost(count) > monthly:
             return False, f"monthly budget reached (${spent:.2f}/${monthly:.2f})"
     max_runs = getattr(provider, "max_concurrent", None)
-    if max_runs is not None:
+    if include_concurrency and max_runs is not None:
         running = conn.execute(
             "SELECT count(DISTINCT external_run_id) AS n FROM person_enrichment WHERE provider=? AND state='running' "
             "AND external_run_id<>''", (provider.name,),
@@ -528,15 +528,21 @@ def enrichment_state(conn, person_id: str) -> list[dict[str, Any]]:
     ).fetchall()]
 
 
+_INVESTOR_INTEREST = (
+    "EXISTS (SELECT 1 FROM collection_items ci WHERE ci.entity_type='person' AND ci.entity_id=p.person_id) "
+    "OR EXISTS (SELECT 1 FROM investor_evaluations e WHERE e.entity_type='person' AND e.entity_id=p.person_id "
+    "AND e.verdict IN ('strong_opportunity','worth_outreach','monitor','needs_research')) "
+    "OR EXISTS (SELECT 1 FROM outreach_records o WHERE o.person_id=p.person_id)"
+)
+
+
 def refresh_interval_days(conn, person_id: str) -> int:
     config = settings.get(conn, "enrichment")
     interest = conn.execute(
-        "SELECT (SELECT count(*) FROM collection_items WHERE entity_type='person' AND entity_id=?) + "
-        "(SELECT count(*) FROM investor_evaluations WHERE entity_type='person' AND entity_id=? AND "
-        " verdict IN ('strong_opportunity','worth_outreach','monitor','needs_research')) + "
-        "(SELECT count(*) FROM outreach_records WHERE person_id=?) AS n", (person_id, person_id, person_id),
-    ).fetchone()["n"]
-    if int(interest) > 0:
+        f"SELECT CASE WHEN {_INVESTOR_INTEREST} THEN 1 ELSE 0 END AS tracked FROM people p WHERE p.person_id=?",
+        (person_id,),
+    ).fetchone()
+    if interest and interest["tracked"]:
         return int(config["refresh_days_high_interest"])
     recent = conn.execute(
         "SELECT count(*) AS n FROM career_events WHERE person_id=? AND detected_at>=?",
@@ -996,10 +1002,20 @@ def mark_stale(conn) -> int:
     return int(cursor.rowcount or 0)
 
 
-def due_for_refresh(conn, limit: int = 100) -> list[str]:
+def scheduled_refresh_limit(provider: PersonEnrichmentProvider, limit: int) -> int:
+    if isinstance(provider, ApifyLinkedInProvider):
+        ceiling = int(os.getenv("APIFY_SCHEDULED_REFRESH_LIMIT", "10"))
+        return max(0, min(ceiling, provider.daily_limit, limit))
+    return max(0, limit)
+
+
+def due_for_refresh(conn, *, provider: str, limit: int = 100) -> list[str]:
     rows = conn.execute(
-        "SELECT person_id FROM person_enrichment WHERE state IN ('successfully_enriched','partially_enriched','stale') "
-        "AND next_refresh_at<>'' AND next_refresh_at<=? ORDER BY next_refresh_at LIMIT ?", (utc_now(), int(limit)),
+        "SELECT p.person_id FROM person_enrichment pe JOIN people p ON p.person_id=pe.person_id "
+        "WHERE pe.provider=? AND p.status='active' AND p.linkedin_url<>'' "
+        "AND pe.state IN ('successfully_enriched','partially_enriched','stale') AND pe.next_refresh_at<>'' "
+        f"AND pe.next_refresh_at<=? ORDER BY CASE WHEN {_INVESTOR_INTEREST} THEN 0 ELSE 1 END, "
+        "pe.next_refresh_at, p.person_id LIMIT ?", (provider, utc_now(), int(limit)),
     ).fetchall()
     return [r["person_id"] for r in rows]
 

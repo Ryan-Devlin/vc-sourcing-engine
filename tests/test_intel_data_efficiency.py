@@ -6,6 +6,7 @@ from __future__ import annotations
 import gzip
 import io
 import json
+import sqlite3
 import urllib.error
 from datetime import datetime, timedelta, timezone
 
@@ -14,7 +15,7 @@ import pytest
 from intel import (discovery, entities, jobs, maintenance, mandates, rdap, scoring, signals, website, workspaces,
                    zone_bridge)
 from intel.discovery import Observation
-from intel_synthetic import FakeFetcher, days_ago
+from intel_synthetic import FakeFetcher, PAGES, days_ago
 
 BOOTSTRAP = {"services": [
     [["com", "net"], ["https://rdap.registry-a.example/com/v1/"]],
@@ -214,6 +215,60 @@ def test_repeated_crawls_do_not_accumulate_rows(intel_conn):
         website.deep_crawl_company(intel_conn, cid, fetcher=FakeFetcher())
     assert counts() == first  # unchanged sites add no rows anywhere
     assert intel_conn.execute("SELECT count(*) FROM website_crawls").fetchone()[0] == 4  # only the crawl log grows
+
+
+def test_queued_crawl_releases_database_before_fetching_and_checks_robots(intel_conn):
+    cid = _company(intel_conn, "vexlor.ai")
+    path = intel_conn.execute("PRAGMA database_list").fetchone()["file"]
+    writer = sqlite3.connect(path, timeout=0.1)
+
+    class SlowSite(FakeFetcher):
+        def fetch(self, url):
+            # A second connection can write while each website request is underway.
+            writer.execute("UPDATE companies SET name='Concurrent update' WHERE company_id=?", (cid,))
+            writer.commit()
+            return super().fetch(url)
+
+    fetcher = SlowSite({**PAGES, "https://vexlor.ai/robots.txt": "User-agent: *\nDisallow: /sitemap.xml\n"})
+    website.set_fetcher_override(fetcher)
+    try:
+        jobs.enqueue(intel_conn, "deep_crawl", "deep_crawl", {"company_id": cid, "reason": "manual"})
+        [job] = jobs.run_pending(intel_conn, queues=["deep_crawl"], max_jobs=1)
+        assert job["result"]["status"] == "succeeded"
+        assert fetcher.requested[0] == "https://vexlor.ai/robots.txt"
+        assert "https://vexlor.ai/sitemap.xml" not in fetcher.requested
+    finally:
+        writer.close()
+
+
+def test_crawl_discards_evidence_when_company_changes_during_fetch(intel_conn):
+    cid = _company(intel_conn, "vexlor.ai")
+    path = intel_conn.execute("PRAGMA database_list").fetchone()["file"]
+    writer = sqlite3.connect(path, timeout=0.1)
+
+    class ChangedSite(FakeFetcher):
+        def fetch(self, url):
+            if url == "https://vexlor.ai/":
+                writer.execute("UPDATE companies SET primary_domain='replacement-synthetic.ai' WHERE company_id=?", (cid,))
+                writer.commit()
+            return super().fetch(url)
+
+    try:
+        result = website.deep_crawl_company(intel_conn, cid, fetcher=ChangedSite(), reason="manual",
+                                            release_before_fetch=True)
+        assert result == {"status": "skipped", "reason": "company_changed_during_fetch"}
+        assert intel_conn.execute("SELECT COUNT(*) FROM website_snapshots").fetchone()[0] == 0
+    finally:
+        writer.close()
+
+
+def test_crawl_stops_at_robots_denied_homepage(intel_conn):
+    cid = _company(intel_conn, "vexlor.ai")
+    fetcher = FakeFetcher({**PAGES, "https://vexlor.ai/robots.txt": "User-agent: *\nDisallow: /\n"})
+    result = website.deep_crawl_company(intel_conn, cid, fetcher=fetcher, reason="manual")
+    assert result["error"] == "robots_disallowed"
+    assert fetcher.requested == ["https://vexlor.ai/robots.txt"]
+    assert intel_conn.execute("SELECT COUNT(*) FROM website_snapshots").fetchone()[0] == 0
 
 
 def test_changing_pages_keep_only_two_snapshots(intel_conn):

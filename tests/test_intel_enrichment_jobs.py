@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from intel import enrichment, entities, jobs, signals
+from intel import curation, enrichment, entities, jobs, pipeline, signals, workspaces
 from intel.enrichment import ApifyLinkedInProvider, EnrichmentRequest, MockEnrichmentProvider
 from intel_synthetic import MARA_URL, TOBIAS_URL, days_ago, profiles
 
@@ -17,6 +17,49 @@ def _person(conn, url=TOBIAS_URL, name="Tobias Wrenfield"):
 
 
 # --------------------------------------------------------------- providers
+
+def test_scheduled_refresh_is_provider_scoped_capped_and_prioritizes_tracked_founders(intel_conn, monkeypatch):
+    monkeypatch.setenv("APIFY_API_TOKEN", "synthetic")
+    monkeypatch.setenv("APIFY_LINKEDIN_ACTOR_ID", "synthetic/actor")
+    monkeypatch.setenv("APIFY_ENRICHMENT_ENABLED", "true")
+    monkeypatch.setenv("APIFY_MONTHLY_BUDGET_USD", "50")
+    monkeypatch.setenv("APIFY_SCHEDULED_REFRESH_LIMIT", "1")
+    tracked = _person(intel_conn)
+    other = _person(intel_conn, MARA_URL, "Mara Quintel")
+    mock_only = _person(intel_conn, "https://www.linkedin.com/in/mock-only-synthetic", "Synthetic Mock")
+    for pid, provider, due in (
+        (tracked, "apify", "2000-01-02"),
+        (other, "apify", "2000-01-01"),
+        (mock_only, "mock", "1999-01-01"),
+    ):
+        enrichment._set_state(intel_conn, pid, provider, "successfully_enriched", next_refresh_at=due)
+    ws = workspaces.create_workspace(intel_conn, slug="test", name="Test")["workspace_id"]
+    collection = curation.create_collection(intel_conn, ws, name="Tracked founders", actor="test")
+    curation.add_item(intel_conn, ws, collection["collection_id"], entity_type="person", entity_id=tracked, actor="test")
+
+    result = pipeline.handle_refresh_enrichment(intel_conn, {"limit": 100}, {})
+    assert result["refresh_requested"] == 1
+    [queued] = jobs.list_jobs(intel_conn, queue="founder_enrichment")
+    assert queued["payload"]["person_id"] == tracked
+    assert enrichment.enrichment_state(intel_conn, mock_only)[0]["provider"] == "mock"
+    monkeypatch.setenv("APIFY_MONTHLY_BUDGET_USD", "0")
+    assert pipeline.handle_refresh_enrichment(intel_conn, {"limit": 100}, {})["refresh_requested"] == 0
+    assert len(jobs.list_jobs(intel_conn, queue="founder_enrichment")) == 1
+
+
+def test_queued_enrichment_does_not_switch_providers_when_configuration_changes(intel_conn, monkeypatch):
+    pid = _person(intel_conn)
+    enrichment.set_provider_override(MockEnrichmentProvider(profiles()))
+    enrichment.request_enrichment(intel_conn, pid)
+    monkeypatch.setenv("APIFY_API_TOKEN", "synthetic")
+    monkeypatch.setenv("APIFY_LINKEDIN_ACTOR_ID", "synthetic/actor")
+    monkeypatch.setenv("APIFY_ENRICHMENT_ENABLED", "true")
+    enrichment.set_provider_override(ApifyLinkedInProvider())
+    [result] = jobs.run_pending(intel_conn, queues=["founder_enrichment"], max_jobs=1)
+    assert result["status"] == "deferred"
+    assert result["reason"] == "Requested enrichment provider is inactive"
+    assert [row["provider"] for row in enrichment.enrichment_state(intel_conn, pid)] == ["mock"]
+
 
 def test_disabled_provider_is_default_and_app_works_without_credentials(intel_conn):
     pid = _person(intel_conn)

@@ -34,7 +34,7 @@ import ssl
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 from urllib.parse import urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 
@@ -165,7 +165,7 @@ class SafeFetcher:
         self.extra_content_types = extra_content_types
         self.https_only = https_only
 
-    def fetch(self, url: str) -> FetchResult:
+    def fetch(self, url: str, *, allowed: Callable[[str], bool] | None = None) -> FetchResult:
         current = url
         for _ in range(MAX_REDIRECTS + 1):
             try:
@@ -174,6 +174,8 @@ class SafeFetcher:
                 host, port, ip = validate_url(current)
             except UnsafeURLError as exc:
                 return FetchResult(url=url, final_url=current, error=f"unsafe_url: {exc}")
+            if allowed is not None and not allowed(current):
+                return FetchResult(url=url, final_url=current, error="robots_disallowed")
             parts = urlsplit(current)
             path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
             conn_cls = _PinnedHTTPSConnection if parts.scheme == "https" else _PinnedHTTPConnection
@@ -700,12 +702,19 @@ def _fresh_crawler_evidence(domain: str, max_age_hours: float):
 
 
 def deep_crawl_company(conn, company_id: str, *, fetcher: Fetcher | None = None, reason: str = "threshold",
-                       priority: float = 0.0, max_pages: int | None = None) -> dict[str, Any]:
-    """Crawl one company's site and persist people, relationships, evidence."""
+                       priority: float = 0.0, max_pages: int | None = None,
+                       release_before_fetch: bool = False) -> dict[str, Any]:
+    """Crawl one company and persist its evidence in a single write phase.
+
+    Queue handlers can end their read transaction before network I/O. Direct
+    callers retain control over any transaction they already have open.
+    """
     config = settings.get(conn, "deep_crawl")
     company = entities.get_company(conn, company_id)
     if not company:
         raise ValueError("Company not found")
+    if company["status"] != "active":
+        return {"status": "skipped", "reason": "inactive_company"}
     domain = company["primary_domain"]
     if not domain:
         return {"status": "skipped", "reason": "no_domain"}
@@ -714,34 +723,40 @@ def deep_crawl_company(conn, company_id: str, *, fetcher: Fetcher | None = None,
     max_pages = int(max_pages or config["max_pages"])
     crawl_id = new_id("crawl")
     started = utc_now()
-    conn.execute(
-        "INSERT INTO website_crawls(crawl_id,company_id,domain,reason,priority,status,started_at,created_at) "
-        "VALUES (?,?,?,?,?,?,?,?)",
-        (crawl_id, company_id, domain, reason, float(priority), "running", started, started),
-    )
+    if release_before_fetch:
+        conn.commit()
     home_url = f"https://{domain}/"
     sitemap_cache: dict[str, list[str]] = {}
     attempted: dict[str, tuple[PageExtraction, int] | None] = {}
 
+    def fetch_public(url):
+        if isinstance(fetcher, SafeFetcher):
+            return fetcher.fetch(url, allowed=robots.allowed if robots.enabled else None)
+        if not robots.allowed(url):
+            return FetchResult(url=url, final_url=url, error="robots_disallowed")
+        return fetcher.fetch(url)
+
     def read_sitemap(url):
         host = normalize_host(url)
         if host not in sitemap_cache:
-            response = fetcher.fetch(f"https://{host}/sitemap.xml")
+            response = fetch_public(f"https://{host}/sitemap.xml")
             sitemap_cache[host] = sitemap_urls(response.text, normalize_domain(url)) if response.ok else []
         return sitemap_cache[host]
 
     def read_page(url):
         if url not in attempted:
             attempted[url] = None
-            if robots.allowed(url):
-                result = fetcher.fetch(url)
-                if getattr(fetcher, "delay_seconds", 0):
-                    time.sleep(float(fetcher.delay_seconds))
-                if result.ok:
-                    attempted[url] = (extract_page(result.text, result.final_url or url), result.status)
+            result = fetch_public(url)
+            delay = getattr(fetcher, "delay_seconds", 0)
+            if delay and result.error != "robots_disallowed":
+                time.sleep(float(delay))
+            if result.ok:
+                attempted[url] = (extract_page(result.text, result.final_url or url), result.status)
         return attempted[url]
 
     home = None
+    failure = ""
+    final_domain = ""
     pages: list[tuple[PageExtraction, int]] = []
     cache_age = float(config["source_cache_max_age_hours"])
     cached = (_fresh_crawler_evidence(domain, cache_age)
@@ -761,24 +776,42 @@ def deep_crawl_company(conn, company_id: str, *, fetcher: Fetcher | None = None,
             cached = None
 
     if not cached:
-        home = fetcher.fetch(home_url)
+        home = fetch_public(home_url)
+        if not home.ok and home.error != "robots_disallowed":
+            home = fetch_public(f"https://www.{domain}/")
         if not home.ok:
-            home = fetcher.fetch(f"https://www.{domain}/")
-        if not home.ok:
-            conn.execute("UPDATE website_crawls SET status='failed', error=?, finished_at=? WHERE crawl_id=?",
-                         ((home.error or f"http_{home.status}")[:300], utc_now(), crawl_id))
-            return {"crawl_id": crawl_id, "status": "failed", "error": home.error or f"http_{home.status}"}
-        final_url = home.final_url or home_url
-        final_domain = normalize_domain(final_url)
-        if final_domain and final_domain != domain:
-            conn.execute("UPDATE domains SET redirects_to=?, updated_at=? WHERE domain=?", (final_domain, utc_now(), domain))
-            entities.ensure_domain(conn, final_domain, company_id=company_id)
-        home_page = extract_page(home.text, final_url)
-        home_page.kind = "home"
-        pages.append((home_page, home.status))
-        if max_pages > 1:
-            candidates = select_pages(final_url, home.text, read_sitemap(final_url), max_pages=max_pages)
-            pages.extend(page for url in candidates if (page := read_page(url)))
+            failure = home.error or f"http_{home.status}"
+        else:
+            final_url = home.final_url or home_url
+            final_domain = normalize_domain(final_url)
+            home_page = extract_page(home.text, final_url)
+            home_page.kind = "home"
+            pages.append((home_page, home.status))
+            if max_pages > 1:
+                candidates = select_pages(final_url, home.text, read_sitemap(final_url), max_pages=max_pages)
+                pages.extend(page for url in candidates if (page := read_page(url)))
+
+    # The conditional insert also opens SQLite's write phase. On Postgres
+    # lock the company against a concurrent domain change or merge until
+    # all collected evidence has been applied.
+    from .db import is_postgres
+
+    lock = " FOR UPDATE" if is_postgres(conn) else ""
+    stored = conn.execute(
+        "INSERT INTO website_crawls(crawl_id,company_id,domain,reason,priority,status,started_at,created_at) "
+        "SELECT ?,company_id,primary_domain,?,?,?,?,? FROM companies "
+        f"WHERE company_id=? AND status='active' AND primary_domain=?{lock}",
+        (crawl_id, reason, float(priority), "running", started, started, company_id, domain),
+    )
+    if not stored.rowcount:
+        return {"status": "skipped", "reason": "company_changed_during_fetch"}
+    if failure:
+        conn.execute("UPDATE website_crawls SET status='failed', error=?, finished_at=? WHERE crawl_id=?",
+                     (failure[:300], utc_now(), crawl_id))
+        return {"crawl_id": crawl_id, "status": "failed", "error": failure}
+    if final_domain and final_domain != domain:
+        conn.execute("UPDATE domains SET redirects_to=?, updated_at=? WHERE domain=?", (final_domain, utc_now(), domain))
+        entities.ensure_domain(conn, final_domain, company_id=company_id)
 
     extractions = [page for page, _ in pages]
     fetched = len(extractions)

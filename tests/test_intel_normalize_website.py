@@ -173,3 +173,35 @@ def test_robots_policy_is_respected():
     policy = website.RobotsPolicy(Robots())
     assert not policy.allowed("https://vexlor.ai/team")
     assert policy.allowed("https://vexlor.ai/about")
+
+
+def test_safe_fetcher_checks_crawl_policy_before_requesting_redirect_target(monkeypatch):
+    requests = []
+
+    class Redirect:
+        status = 302
+
+        def getheader(self, name, default=None):
+            return "https://vexlor.ai/private" if name == "Location" else default
+
+        def read(self, size):
+            return b""
+
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, method, path, headers):
+            requests.append(path)
+
+        def getresponse(self):
+            return Redirect()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(website, "validate_url", lambda url: ("vexlor.ai", 443, "93.184.216.34"))
+    monkeypatch.setattr(website, "_PinnedHTTPSConnection", Connection)
+    result = website.SafeFetcher().fetch("https://vexlor.ai/", allowed=lambda url: not url.endswith("/private"))
+    assert result.error == "robots_disallowed" and result.final_url == "https://vexlor.ai/private"
+    assert requests == ["/"]
