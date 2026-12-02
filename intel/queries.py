@@ -16,6 +16,7 @@ collection) always join through the caller's ``workspace_id``.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from typing import Any
 
 from . import entities, signals
@@ -178,6 +179,32 @@ def _rank_version(conn, workspace_id: str, mandate_id: str) -> str:
     return row["mandate_version_id"] if row else ""
 
 
+def _first_by_entity(conn, *, ids, entity, columns, tables, where, order, params=()):
+    """Fetch one related row per page entity. SQL fragments are fixed by callers."""
+    placeholders = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        f"SELECT * FROM (SELECT {entity} AS lookup_id, {columns}, "
+        f"ROW_NUMBER() OVER (PARTITION BY {entity} ORDER BY {order}) AS lookup_rank "
+        f"FROM {tables} WHERE {entity} IN ({placeholders}) AND {where}) ranked WHERE lookup_rank=1",
+        (*ids, *params),
+    )
+    result = {}
+    for row in rows:
+        item = dict(row)
+        lookup_id = item.pop("lookup_id")
+        item.pop("lookup_rank")
+        result[lookup_id] = item
+    return result
+
+
+def _page_verdicts(conn, ids, workspace_id, entity_type):
+    return _first_by_entity(
+        conn, ids=ids, entity="entity_id", columns="verdict", tables="investor_evaluations",
+        where="workspace_id=? AND entity_type=?", order="updated_at DESC, evaluation_id",
+        params=(workspace_id, entity_type),
+    )
+
+
 def rank_companies(conn, *, workspace_id: str, filters: dict | None = None, sort: str = "quality",
                    direction: str = "desc", mandate_id: str = "", limit: int = 50, offset: int = 0) -> dict[str, Any]:
     version_id = _rank_version(conn, workspace_id, mandate_id)
@@ -206,17 +233,24 @@ def rank_companies(conn, *, workspace_id: str, filters: dict | None = None, sort
         f"c.product_maturity, c.first_observed_at, c.last_enriched_at, c.created_at{select_extra} FROM companies c {join} "
         f"WHERE c.status='active' AND {where} ORDER BY {order}, c.company_id LIMIT ? OFFSET ?",
         (*join_params, *params, limit, int(offset))).fetchall()
+    if not rows:
+        return {"total": int(total), "limit": limit, "offset": int(offset), "rows": []}
+    ids = [row["company_id"] for row in rows]
+    placeholders = ",".join("?" for _ in ids)
+    sources = defaultdict(list)
+    for source in conn.execute(
+        "SELECT DISTINCT entity_id, provider FROM discovery_observations WHERE entity_type='company' "
+        f"AND entity_id IN ({placeholders}) ORDER BY entity_id, provider", ids,
+    ):
+        sources[source["entity_id"]].append(source["provider"])
+    verdicts = _page_verdicts(conn, ids, workspace_id, "company")
     items = []
     for row in rows:
         item = dict(row)
         item["sectors"] = loads(item.pop("sectors_json"), [])
-        item["discovery_sources"] = [r["provider"] for r in conn.execute(
-            "SELECT DISTINCT provider FROM discovery_observations WHERE entity_type='company' AND entity_id=?",
-            (item["company_id"],)).fetchall()]
-        evaluation = conn.execute(
-            "SELECT verdict FROM investor_evaluations WHERE workspace_id=? AND entity_type='company' AND entity_id=? "
-            "ORDER BY updated_at DESC LIMIT 1", (workspace_id, item["company_id"])).fetchone()
-        item["evaluation_status"] = evaluation["verdict"] if evaluation else ""
+        company_id = item["company_id"]
+        item["discovery_sources"] = sources[company_id]
+        item["evaluation_status"] = verdicts.get(company_id, {}).get("verdict", "")
         items.append(item)
     return {"total": int(total), "limit": limit, "offset": int(offset), "rows": items}
 
@@ -244,36 +278,50 @@ def rank_people(conn, *, workspace_id: str, filters: dict | None = None, sort: s
         f"WHERE entity_type='person' AND active=1 AND category='founder_temperature' GROUP BY entity_id) la ON la.entity_id=p.person_id "
         f"WHERE p.status='active' AND {where} ORDER BY {order}, p.person_id LIMIT ? OFFSET ?",
         (mandate_id, version_id, workspace_id, *params, limit, int(offset))).fetchall()
+    if not rows:
+        return {"total": int(total), "limit": limit, "offset": int(offset), "rows": []}
+    ids = [row["person_id"] for row in rows]
+    companies = _first_by_entity(
+        conn, ids=ids, entity="cp.person_id",
+        columns="c.company_id, c.name, c.primary_domain, cp.relationship_type, cp.title",
+        tables="company_people cp JOIN companies c ON c.company_id=cp.company_id",
+        where="c.status='active'", order="cp.confidence DESC, cp.rel_id",
+    )
+    positions = _first_by_entity(
+        conn, ids=ids, entity="person_id", columns="organization, title", tables="employment_history",
+        where="is_current=1", order="start_date DESC, employment_id",
+    )
+    top_signals = _first_by_entity(
+        conn, ids=ids, entity="entity_id", columns="signal_type, explanation, event_at, detected_at", tables="signals",
+        where="entity_type='person' AND active=1 AND scoring=1",
+        order="CASE WHEN category='founder_temperature' THEN 0 ELSE 1 END, "
+              "CASE WHEN event_at<>'' THEN event_at ELSE detected_at END DESC, signal_id",
+    )
+    enrichment = _first_by_entity(
+        conn, ids=ids, entity="person_id", columns="state", tables="person_enrichment",
+        where="1=1", order="updated_at DESC, provider",
+    )
+    verdicts = _page_verdicts(conn, ids, workspace_id, "person")
+    sources = _first_by_entity(
+        conn, ids=ids, entity="entity_id", columns="provider", tables="discovery_observations",
+        where="entity_type='person'", order="discovered_at, observation_id",
+    )
+    missing_sources = [person_id for person_id in ids if person_id not in sources]
+    if missing_sources:
+        sources.update(_first_by_entity(
+            conn, ids=missing_sources, entity="person_id", columns="source AS provider", tables="person_identifiers",
+            where="1=1", order="created_at, scheme, value",
+        ))
     items = []
     for row in rows:
         item = dict(row)
-        company = conn.execute(
-            "SELECT c.company_id, c.name, c.primary_domain, cp.relationship_type, cp.title FROM company_people cp "
-            "JOIN companies c ON c.company_id=cp.company_id WHERE cp.person_id=? AND c.status='active' "
-            "ORDER BY cp.confidence DESC LIMIT 1", (item["person_id"],)).fetchone()
-        item["company"] = dict(company) if company else None
-        position = conn.execute(
-            "SELECT organization, title FROM employment_history WHERE person_id=? AND is_current=1 ORDER BY start_date DESC LIMIT 1",
-            (item["person_id"],)).fetchone()
-        item["current_position"] = dict(position) if position else None
-        top = conn.execute(
-            "SELECT signal_type, explanation, event_at, detected_at FROM signals WHERE entity_type='person' AND entity_id=? "
-            "AND active=1 AND scoring=1 ORDER BY CASE WHEN category='founder_temperature' THEN 0 ELSE 1 END, "
-            "CASE WHEN event_at<>'' THEN event_at ELSE detected_at END DESC LIMIT 1", (item["person_id"],)).fetchone()
-        item["top_signal"] = dict(top) if top else None
-        state = conn.execute("SELECT state FROM person_enrichment WHERE person_id=? ORDER BY updated_at DESC LIMIT 1",
-                             (item["person_id"],)).fetchone()
-        item["enrichment_state"] = state["state"] if state else "not_requested"
-        evaluation = conn.execute(
-            "SELECT verdict FROM investor_evaluations WHERE workspace_id=? AND entity_type='person' AND entity_id=? "
-            "ORDER BY updated_at DESC LIMIT 1", (workspace_id, item["person_id"])).fetchone()
-        item["evaluation_status"] = evaluation["verdict"] if evaluation else ""
-        source = conn.execute("SELECT provider FROM discovery_observations WHERE entity_type='person' AND entity_id=? "
-                              "ORDER BY discovered_at LIMIT 1", (item["person_id"],)).fetchone()
-        if not source:
-            source = conn.execute("SELECT source AS provider FROM person_identifiers WHERE person_id=? "
-                                  "ORDER BY created_at LIMIT 1", (item["person_id"],)).fetchone()
-        item["discovery_source"] = source["provider"] if source else ""
+        person_id = item["person_id"]
+        item["company"] = companies.get(person_id)
+        item["current_position"] = positions.get(person_id)
+        item["top_signal"] = top_signals.get(person_id)
+        item["enrichment_state"] = enrichment.get(person_id, {}).get("state", "not_requested")
+        item["evaluation_status"] = verdicts.get(person_id, {}).get("verdict", "")
+        item["discovery_source"] = sources.get(person_id, {}).get("provider", "")
         items.append(item)
     return {"total": int(total), "limit": limit, "offset": int(offset), "rows": items}
 

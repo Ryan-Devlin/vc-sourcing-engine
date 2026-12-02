@@ -29,6 +29,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from . import db
 from .util import as_bool, content_hash, dumps, loads, new_id, utc_now
 
 PRICES_PER_MTOK = {  # input, output (USD). Update when pricing changes.
@@ -71,7 +72,7 @@ class AnthropicProvider:
         import anthropic
 
         self._anthropic = anthropic
-        self.client = anthropic.Anthropic()
+        self.client = anthropic.Anthropic(max_retries=0)
 
     def complete(self, *, model: str, system: str, user: str, schema: dict[str, Any],
                  max_tokens: int, effort: str) -> LLMResponse:
@@ -132,6 +133,10 @@ def model_for(task: str) -> str:
 def estimate_cost(model: str, tokens_in: int, tokens_out: int) -> float:
     price_in, price_out = PRICES_PER_MTOK.get(model, (0.0, 0.0))
     return round(tokens_in / 1e6 * price_in + tokens_out / 1e6 * price_out, 6)
+
+
+def daily_call_limit() -> int:
+    return max(0, int(os.getenv("INTEL_LLM_DAILY_CALL_LIMIT", "20")))
 
 
 # --------------------------------------------------------------- validation
@@ -228,12 +233,30 @@ def run_task(conn, task: str, text: str, *, evidence_refs: list[str] | None = No
     model = model_for(task)
     user = f"{spec['instruction']}\n\n{fence(text[:60000])}"
     input_hash = content_hash({"system": SYSTEM_BASE, "user": user, "schema": spec["schema"]})
+    paid = isinstance(provider, AnthropicProvider)
+    if paid:
+        # Serialize admission and cache lookup inside the caller's transaction.
+        # SQLite acquires its writer lock even when this insert conflicts.
+        if db.is_postgres(conn):
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (f"{db.schema_name()}:intel_llm",))
+        else:
+            conn.execute(
+                "INSERT INTO provider_state(provider,updated_at) VALUES ('intel_llm',?) "
+                "ON CONFLICT(provider) DO NOTHING", (utc_now(),),
+            )
     if use_cache:
         cached = conn.execute(
             "SELECT * FROM llm_calls WHERE task=? AND prompt_version=? AND model=? AND input_hash=? AND valid=1 "
             "ORDER BY created_at DESC LIMIT 1", (task, spec["prompt_version"], model, input_hash)).fetchone()
         if cached:
             return {"ok": True, "cached": True, "call_id": cached["call_id"], "output": loads(cached["output_json"], {})}
+    if paid:
+        used = conn.execute(
+            "SELECT COUNT(*) AS n FROM llm_calls WHERE provider='anthropic' AND created_at>=?",
+            (utc_now()[:10],),
+        ).fetchone()["n"]
+        if used >= daily_call_limit():
+            return {"ok": False, "cached": False, "call_id": "", "output": None, "error": "Claude daily call limit reached"}
     started = time.monotonic()
     response = provider.complete(model=model, system=SYSTEM_BASE, user=user, schema=spec["schema"],
                                  max_tokens=spec["max_tokens"], effort=spec["effort"])

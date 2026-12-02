@@ -13,11 +13,17 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import UUID
 
 from ..discovery import Observation, env_ready, register_provider
+from ..enrichment import record_usage
 from ..normalize import normalize_domain, normalize_host
 from ..util import age_days, as_bool, content_hash, dumps, loads
 
 API = "https://api.crunchbase.com/v4/data"
 MAX_BODY = 1_000_000
+MAX_DAILY_COMPANIES = 5
+
+
+def daily_company_limit():
+    return min(MAX_DAILY_COMPANIES, max(0, int(os.getenv("INTEL_CRUNCHBASE_DAILY_COMPANY_LIMIT", "5"))))
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -55,7 +61,7 @@ class CrunchbaseProvider:
     description = "Licensed Crunchbase funding rounds for an approved shortlist of existing company domains."
     required_env = ("CRUNCHBASE_API_KEY",)
     interval_hours = 24
-    batch_limit = 5
+    batch_limit = MAX_DAILY_COMPANIES
     daily_budget = True
 
     def __init__(self, opener=None):
@@ -75,17 +81,25 @@ class CrunchbaseProvider:
             return ok, reason
         if not as_bool(os.getenv("INTEL_CRUNCHBASE_ENABLED", "false")):
             return False, "Set INTEL_CRUNCHBASE_ENABLED after confirming funding data access"
+        if not daily_company_limit():
+            return False, "Crunchbase daily company limit is zero"
         return (True, "") if self.domains else (False, "Set INTEL_CRUNCHBASE_DOMAINS to an approved shortlist")
 
     def bind(self, conn):
         self.conn = conn
 
-    def _request(self, path, body=None):
+    def _request(self, path, domain, operation, body=None):
         data = json.dumps(body).encode() if body is not None else None
         request = Request(API + path, data=data, headers={
             "X-cb-user-key": os.getenv("CRUNCHBASE_API_KEY", "").strip(),
             "Accept": "application/json", "Content-Type": "application/json",
         })
+        # Persist attempted usage before I/O, including failures with unknown
+        # billing. Discovery commits the daily reservation before fetch.
+        record_usage(self.conn, self.name, operation, detail={
+            "cost_state": "unknown", "targets": [content_hash(domain)[:24]],
+        })
+        self.conn.commit()
         try:
             with self.opener(request, timeout=12) as response:
                 payload = response.read(MAX_BODY + 1)
@@ -106,7 +120,7 @@ class CrunchbaseProvider:
         return result
 
     def _match(self, domain):
-        result = self._request("/searches/organizations", {
+        result = self._request("/searches/organizations", domain, "organization_search", {
             "field_ids": ["identifier", "website_url"],
             "query": [{"field_id": "website_url", "operator_id": "domain_eq", "type": "predicate", "values": [domain]}],
             "limit": 3,
@@ -144,7 +158,7 @@ class CrunchbaseProvider:
             observations.extend(self._history(domain, company["company_id"]))
             checked[keys[domain]] = today
             taken += 1
-            if taken >= max(1, min(limit, self.batch_limit)):
+            if taken >= min(max(1, limit), daily_company_limit()):
                 cursor = (index + 1) % len(cfg)
                 break
         return observations, dumps({"cursor": cursor, "checked": checked})
@@ -164,7 +178,7 @@ class CrunchbaseProvider:
             return []
         params = urlencode({"field_ids": "identifier,website,funding_total,last_equity_funding_type",
                             "card_ids": "raised_funding_rounds"})
-        entity = self._request(f"/entities/organizations/{org_id}?{params}")
+        entity = self._request(f"/entities/organizations/{org_id}?{params}", domain, "funding_lookup")
         fields = entity.get("properties") or {}
         ident = fields.get("identifier") or {}
         site = fields.get("website")

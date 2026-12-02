@@ -51,11 +51,12 @@ TEST_DATABASE_URL=postgresql://… .venv/bin/python -m pytest tests/test_intel_p
 | `INTEL_RETAIN_*_DAYS` | 14/90/30/400/30 | Retention for jobs, dead jobs, provider runs, usage, failed LLM calls |
 | `INTEL_SCORE_FRESHNESS_STEP` | 5 | Points a time-only score change must move before it is recorded |
 | `INTEL_ENRICHMENT_PROVIDER` | unset → disabled | `apify` or `mock` |
-| `APIFY_*` | see PROVIDERS.md | Apify adapter |
-| `INTEL_LLM_ENABLED`, `INTEL_LLM_MODEL`, `INTEL_LLM_MODEL_<TASK>` | false / `claude-opus-5-5` | Optional LLM layer (uses `ANTHROPIC_API_KEY`) |
+| `APIFY_*` | see PROVIDERS.md | Apify adapter with a $50 UTC monthly budget by default |
+| `INTEL_LLM_ENABLED`, `INTEL_LLM_MODEL`, `INTEL_LLM_DAILY_CALL_LIMIT` | false / `claude-opus-5-5` / 20 | Optional Claude tasks and their UTC daily request cap |
 | `INTEL_UNIVERSITY_PAGES_ENABLED`, `INTEL_UNIVERSITY_VENTURE_PAGES` | true / MIT and NYU rosters | Rotate across up to four official university venture pages |
 | `INTEL_ACCELERATOR_SOURCES`, `INTEL_UNIVERSITY_SOURCES`, `INTEL_CROSSREF_TOPICS` | unset | Enable approved accelerator or university CSV rosters and topic-based Crossref discovery |
 | `CRUNCHBASE_API_KEY`, `INTEL_CRUNCHBASE_ENABLED`, `INTEL_CRUNCHBASE_DOMAINS` | unset / false / unset | Enable licensed funding history for an explicit shortlist |
+| `INTEL_CRUNCHBASE_DAILY_COMPANY_LIMIT` | 5 | UTC daily company cap, configurable from 0 to 5 |
 | `INTEL_RESEARCH_PROVIDER` | unset | Reserved for licensed research adapters |
 
 ## Deployment (Railway)
@@ -82,6 +83,18 @@ or worker start, not at web boot.
    use to confirm an `intel` archive appears.
 
 ## Running and inspecting the pipeline
+
+**Analytics** reports provider usage across the installation. Reported Apify
+charges and outstanding estimates appear separately. Claude tasks show token
+estimates where rates are recorded. Legacy Claude and Crunchbase usage may
+have no recorded price. Repeat counts cover tracked targets in the reporting
+window and include scheduled refreshes. Legacy Claude's hourly and daily
+limits apply to ordinary jobs. Administrator overrides are audited.
+
+Discovery source metrics follow the selected company cohort. Each company
+counts once per discovery provider. Shortlisted companies have a positive
+investor verdict and qualify under at least one current active mandate in
+the viewer's workspace.
 
 - **Scheduler tick** (`pipeline.tick`, hourly keys): runs every available
   discovery provider, schedules deep crawls (threshold + exploration), daily

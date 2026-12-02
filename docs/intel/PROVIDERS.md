@@ -102,6 +102,8 @@ card. An already matched organization needs only the card lookup. Ambiguous
 matches are skipped. The integration keeps a compact history of up to 100
 rounds per response, their disclosed USD amounts and investor names. The
 provider's rollup can supply a fallback total and stage for mandate scoring.
+Set `INTEL_CRUNCHBASE_DAILY_COMPANY_LIMIT` to lower the cap or to zero to
+pause requests. Analytics counts requests as unpriced usage.
 
 ### Add a discovery provider
 
@@ -222,9 +224,10 @@ The HarvestAPI actor has built-in input and output mapping for its profile
 details mode without email collection. Other actors can override the input
 template and dotted-path output mapping. The worker pools due jobs by
 canonical profile URL and polls each actor run once per interval. It reserves
-the estimated cost at submission, caps the run when a monthly budget is set,
-and replaces the estimate with the reported charge after completion. The
-monthly limit covers Sourcing's own recorded runs.
+the estimated cost at submission, sets a per-run charge cap, and replaces
+the estimate with the reported charge after completion. The UTC monthly
+limit defaults to $50 and covers Sourcing's recorded runs. Set it to zero
+to pause paid submissions.
 
 Start with **Enrich profile** on a few approved founders with known URLs.
 With `APIFY_MAPPING_VALIDATED=false` the worker saves normalized snapshots in

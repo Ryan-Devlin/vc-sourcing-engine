@@ -2,6 +2,9 @@
 
 import io
 import json
+from urllib.error import URLError
+
+import pytest
 
 from intel import discovery, entities, mandates, queries
 from intel.providers import crunchbase
@@ -67,10 +70,31 @@ def test_crunchbase_ambiguous_domain_never_requests_funding_history(monkeypatch)
     requests = []
     provider = crunchbase.CrunchbaseProvider()
 
-    def fetch(path, body=None):
+    def fetch(path, domain, operation, body=None):
         requests.append(path)
         return {"count": 2, "entities": [{"uuid": ORG, "properties": {"website_url": DOMAIN}}]}
 
     monkeypatch.setattr(provider, "_request", fetch)
     assert provider._match(DOMAIN) == ""
     assert requests == ["/searches/organizations"]
+
+
+def test_crunchbase_retains_failed_request_usage_and_does_not_retry_the_daily_run(intel_conn, monkeypatch):
+    monkeypatch.setenv("CRUNCHBASE_API_KEY", "synthetic-key")
+    monkeypatch.setenv("INTEL_CRUNCHBASE_ENABLED", "true")
+    monkeypatch.setenv("INTEL_CRUNCHBASE_DOMAINS", DOMAIN)
+    entities.upsert_company(intel_conn, domain=DOMAIN)
+
+    def unavailable(request, timeout):
+        raise URLError("synthetic timeout")
+
+    provider = crunchbase.CrunchbaseProvider(unavailable)
+    monkeypatch.setitem(discovery._REGISTRY, "crunchbase", lambda: provider)
+    with pytest.raises(RuntimeError, match="Crunchbase request failed"):
+        discovery.run_provider(intel_conn, "crunchbase")
+    assert discovery.run_provider(intel_conn, "crunchbase")["status"] == "cooldown"
+    [usage] = intel_conn.execute("SELECT * FROM provider_usage WHERE provider='crunchbase'").fetchall()
+    assert usage["operation"] == "organization_search"
+    detail = json.loads(usage["detail_json"])
+    assert detail["cost_state"] == "unknown" and len(detail["targets"]) == 1
+    assert DOMAIN not in usage["detail_json"]

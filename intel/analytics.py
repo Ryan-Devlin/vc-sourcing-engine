@@ -12,10 +12,11 @@ reported beside every rate.
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .util import loads
+from .util import as_bool, loads
 
 POSITIVE_VERDICTS = ("strong_opportunity", "worth_outreach")
 
@@ -210,15 +211,128 @@ def investor_agreement(conn, workspace_id: str) -> dict[str, Any]:
             "agreement_rate": round(agree / pairs, 4) if pairs else None}
 
 
-def source_quality(conn, workspace_id: str) -> list[dict[str, Any]]:
+def source_quality(conn, workspace_id: str, *, cohort_days: int = 90) -> list[dict[str, Any]]:
     rows = conn.execute(
-        "SELECT o.provider, count(DISTINCT o.entity_id) AS companies, "
-        "count(DISTINCT CASE WHEN e.evaluation_id IS NOT NULL THEN o.entity_id END) AS evaluated, "
-        "count(DISTINCT CASE WHEN e.verdict IN ('strong_opportunity','worth_outreach') THEN o.entity_id END) AS positive "
-        "FROM discovery_observations o LEFT JOIN investor_evaluations e ON e.entity_type='company' AND e.entity_id=o.entity_id "
-        "AND e.workspace_id=? WHERE o.entity_type='company' GROUP BY o.provider ORDER BY companies DESC", (workspace_id,)).fetchall()
-    return [{**dict(r), "positive_rate_of_evaluated": round(r["positive"] / r["evaluated"], 4) if r["evaluated"] else None}
-            for r in rows]
+        "WITH cohort AS ("
+        "SELECT c.company_id, "
+        "CASE WHEN EXISTS (SELECT 1 FROM mandate_evaluations me JOIN mandates m ON m.mandate_id=me.mandate_id "
+        "JOIN mandate_versions v ON v.mandate_id=m.mandate_id AND v.version=m.current_version "
+        "WHERE me.entity_type='company' AND me.entity_id=c.company_id AND me.workspace_id=? AND m.workspace_id=me.workspace_id "
+        "AND m.active=1 AND m.archived=0 AND me.is_latest=1 AND me.mandate_version_id=v.mandate_version_id "
+        "AND me.eligibility='eligible') THEN 1 ELSE 0 END AS eligible, "
+        "CASE WHEN EXISTS (SELECT 1 FROM investor_evaluations e WHERE e.entity_type='company' AND e.entity_id=c.company_id "
+        "AND e.workspace_id=?) THEN 1 ELSE 0 END AS evaluated, "
+        "CASE WHEN EXISTS (SELECT 1 FROM investor_evaluations e WHERE e.entity_type='company' AND e.entity_id=c.company_id "
+        "AND e.workspace_id=? AND e.verdict IN ('strong_opportunity','worth_outreach')) THEN 1 ELSE 0 END AS positive "
+        "FROM companies c WHERE c.status='active' AND COALESCE(NULLIF(c.first_observed_at,''),c.created_at)>=?"
+        "), source_companies AS ("
+        "SELECT DISTINCT o.provider, k.company_id, k.eligible, k.evaluated, k.positive "
+        "FROM cohort k JOIN discovery_observations o ON o.entity_type='company' AND o.entity_id=k.company_id "
+        "WHERE o.event_type IN ('discovered','screened','roster_listing','public_product_demo','manual_addition','imported') "
+        "OR (o.provider='sec_form_d' AND o.event_type='funding_disclosed')) "
+        "SELECT provider, COUNT(*) AS companies, SUM(eligible) AS eligible, SUM(evaluated) AS evaluated, "
+        "SUM(positive) AS positive, SUM(eligible * positive) AS shortlisted "
+        "FROM source_companies GROUP BY provider ORDER BY shortlisted DESC, eligible DESC, companies DESC, provider",
+        (workspace_id, workspace_id, workspace_id, _since(cohort_days)),
+    ).fetchall()
+    return [{**dict(row), "match_rate": round(row["eligible"] / row["companies"], 4),
+             "positive_rate_of_evaluated": round(row["positive"] / row["evaluated"], 4) if row["evaluated"] else None}
+            for row in rows]
+
+
+def _legacy_claude_usage(since: str) -> tuple[int | None, int | None]:
+    from .providers.legacy import _pipeline_read_connection
+
+    conn = None
+    try:
+        conn = _pipeline_read_connection()
+        if conn is not None:
+            row = conn.execute(
+                "SELECT COUNT(*) AS calls, COUNT(NULLIF(domain,'')) - COUNT(DISTINCT NULLIF(domain,'')) AS repeats "
+                "FROM claude_calls WHERE called_at>=?", (since,),
+            ).fetchone()
+            return int(row["calls"]), int(row["repeats"])
+    except Exception:
+        # Older/standalone installations may have no readable legacy store.
+        pass
+    finally:
+        if conn is not None:
+            conn.close()
+    return None, None
+
+
+def spend_report(conn, *, days: int = 30) -> dict[str, Any]:
+    """Installation-wide usage. A missing charge is represented by an unpriced unit."""
+    from continuous_pipeline import claude_limits
+
+    from . import enrichment, llm
+    from .providers.crunchbase import CrunchbaseProvider, daily_company_limit
+
+    since = _since(days)
+    provider = enrichment.active_provider()
+    apify = provider if isinstance(provider, enrichment.ApifyLinkedInProvider) else enrichment.ApifyLinkedInProvider()
+    crunchbase = CrunchbaseProvider()
+    crunchbase_state = conn.execute("SELECT enabled FROM provider_state WHERE provider='crunchbase'").fetchone()
+    tracked = {
+        "apify": {"provider": "apify", "unit": "profiles", "calls": 0, "units": 0,
+                  "reported_usd": None, "estimated_usd": None, "unpriced_units": 0,
+                  "daily_limit": apify.daily_limit, "monthly_limit_usd": apify.monthly_budget,
+                  "configured": provider.name == "apify" and apify.status().enabled},
+        "crunchbase": {"provider": "crunchbase", "unit": "requests", "calls": 0, "units": 0,
+                       "reported_usd": None, "estimated_usd": None, "unpriced_units": 0,
+                       "daily_limit": daily_company_limit() * 2,
+                       "configured": crunchbase.available()[0] and (not crunchbase_state or bool(crunchbase_state["enabled"]))},
+    }
+    seen = {name: set() for name in tracked}
+    tagged = dict.fromkeys(tracked, 0)
+    repeats = dict.fromkeys(tracked, 0)
+    for row in conn.execute(
+        "SELECT provider, operation, units, cost_usd, detail_json FROM provider_usage "
+        "WHERE provider IN ('apify','crunchbase') AND occurred_at>=?", (since,),
+    ):
+        name = row["provider"]
+        usage = tracked[name]
+        usage["calls"] += 1
+        usage["units"] += row["units"]
+        detail = loads(row["detail_json"], {})
+        state = detail.get("cost_state")
+        if state in ("estimated", "reported"):
+            column = f"{state}_usd"
+            usage[column] = (usage[column] or 0.0) + row["cost_usd"]
+        else:
+            usage["unpriced_units"] += row["units"]
+        for target in set(detail.get("targets") or []):
+            key = (row["operation"], target)
+            repeats[name] += int(key in seen[name])
+            tagged[name] += 1
+            seen[name].add(key)
+
+    for name, usage in tracked.items():
+        usage["repeat_units"] = repeats[name] if tagged[name] else None
+        usage["tracked_units"] = tagged[name]
+
+    legacy_calls, legacy_repeats = _legacy_claude_usage(since)
+    claude_hourly, claude_daily = claude_limits()
+    legacy = {"provider": "legacy_claude", "unit": "reviews", "calls": legacy_calls, "units": legacy_calls,
+              "reported_usd": None, "estimated_usd": None, "unpriced_units": legacy_calls,
+              "repeat_units": legacy_repeats, "tracked_units": legacy_calls, "daily_limit": claude_daily,
+              "hourly_limit": claude_hourly, "configured": bool(os.getenv("ANTHROPIC_API_KEY", "").strip())}
+
+    priced_models = tuple(llm.PRICES_PER_MTOK)
+    placeholders = ",".join("?" for _ in priced_models)
+    model_price = f"(cost_usd > 0 OR (model IN ({placeholders}) AND input_tokens + output_tokens > 0))"
+    row = conn.execute(
+        "SELECT COUNT(*) AS calls, COUNT(DISTINCT input_hash) AS targets, "
+        f"SUM(CASE WHEN {model_price} THEN 1 ELSE 0 END) AS priced, "
+        f"SUM(CASE WHEN {model_price} THEN cost_usd ELSE NULL END) AS estimated "
+        "FROM llm_calls WHERE provider='anthropic' AND created_at>=?", (*priced_models, *priced_models, since),
+    ).fetchone()
+    intel_llm = {"provider": "intel_claude", "unit": "requests", "calls": row["calls"], "units": row["calls"],
+                 "reported_usd": None, "estimated_usd": row["estimated"],
+                 "unpriced_units": row["calls"] - (row["priced"] or 0), "repeat_units": row["calls"] - row["targets"],
+                 "tracked_units": row["calls"], "daily_limit": llm.daily_call_limit(),
+                 "configured": legacy["configured"] and as_bool(os.getenv("INTEL_LLM_ENABLED", "false"))}
+    return {"days": days, "rows": [tracked["apify"], legacy, intel_llm, tracked["crunchbase"]]}
 
 
 def enrichment_cost_per_qualified(conn, workspace_id: str, days: int = 90) -> dict[str, Any]:

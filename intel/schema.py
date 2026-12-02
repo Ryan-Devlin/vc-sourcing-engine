@@ -784,4 +784,9 @@ CREATE TABLE IF NOT EXISTS entity_merges (
 
 MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "initial venture intelligence schema", MIGRATION_1),
+    (2, "index company interest for crawl priority", """
+        CREATE INDEX IF NOT EXISTS idx_collection_items_entity ON collection_items(entity_type, entity_id);
+        CREATE INDEX IF NOT EXISTS idx_investor_evals_interest ON investor_evaluations(entity_type, entity_id, verdict);
+        CREATE INDEX IF NOT EXISTS idx_llm_calls_provider_date ON llm_calls(provider, created_at);
+    """),
 ]

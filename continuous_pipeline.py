@@ -1571,7 +1571,7 @@ def claude_attempted_without_verdict(
     return sorted(attempted - settled)
 
 
-def claude_allowance(conn: sqlite3.Connection) -> int:
+def claude_limits() -> tuple[int, int]:
     config = load_run_config()
     # CLAUDE_DAILY_LIMIT is a ceiling, not a default. The dashboard could
     # previously set anything up to 5000 and did -- it was sitting at 151 while
@@ -1584,7 +1584,11 @@ def claude_allowance(conn: sqlite3.Connection) -> int:
             int(config.get("claude_daily_limit", CLAUDE_DAILY_LIMIT)),
         ),
     )
-    hourly_limit = min(CLAUDE_HOURLY_LIMIT, daily_limit)
+    return min(CLAUDE_HOURLY_LIMIT, daily_limit), daily_limit
+
+
+def claude_allowance(conn: sqlite3.Connection) -> int:
+    hourly_limit, daily_limit = claude_limits()
     now = datetime.now(timezone.utc)
     hour_cutoff = (
         now - timedelta(hours=1)

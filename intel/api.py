@@ -840,8 +840,14 @@ def analytics_agreement(member: dict = Depends(can("view"))):
 
 
 @router.get("/analytics/sources")
-def analytics_sources(member: dict = Depends(can("view"))):
-    return _with_conn(lambda c: {"rows": analytics.source_quality(c, member["workspace_id"])}, read_only=True)
+def analytics_sources(cohort_days: int = Query(90, ge=1, le=3650), member: dict = Depends(can("view"))):
+    return _with_conn(lambda c: {"rows": analytics.source_quality(c, member["workspace_id"], cohort_days=cohort_days)},
+                      read_only=True)
+
+
+@router.get("/analytics/spend")
+def analytics_spend(days: int = Query(30, ge=1, le=365), member: dict = Depends(can("view"))):
+    return _with_conn(lambda c: analytics.spend_report(c, days=days), read_only=True)
 
 
 @router.get("/analytics/cost")

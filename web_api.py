@@ -1742,14 +1742,13 @@ def _execute_queued_claude(target: str, *, override_budget: bool = False) -> boo
         except subprocess.TimeoutExpired as exc:
             finish_claude_review(target, error="Claude review timed out")
             return True
-        attempted = report_path.exists()
         attempt_data = {}
-        if attempted:
+        if report_path.exists():
             try:
                 attempt_data = json.loads(report_path.read_text(encoding="utf-8"))
             except (OSError, ValueError, TypeError):
                 attempt_data = {}
-    if attempted:
+    if target in attempt_data.get("attempted_domains", []):
         pipeline = connect_pipeline_db()
         try:
             pipeline.execute(

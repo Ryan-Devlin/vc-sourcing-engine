@@ -311,7 +311,7 @@ class ApifyLinkedInProvider:
         self.batch_size = max(1, min(100, int(os.getenv("APIFY_PROFILE_BATCH_SIZE", "10") or 10)))
         self.daily_limit = int(os.getenv("APIFY_DAILY_PROFILE_LIMIT", "100") or 100)
         budget = os.getenv("APIFY_MONTHLY_BUDGET_USD", "").strip()
-        self.monthly_budget = float(budget) if budget else None
+        self.monthly_budget = max(0.0, float(budget or "50"))
         self.cost_per_profile = float(os.getenv("APIFY_ESTIMATED_COST_PER_PROFILE_USD", "0.01") or 0.01)
         self.input_template = loads(os.getenv("APIFY_LINKEDIN_INPUT_TEMPLATE", ""), None) or (
             HARVEST_PROFILE_INPUT if self.harvest else {"profileUrls": "{urls}"}
@@ -358,9 +358,7 @@ class ApifyLinkedInProvider:
         if not status.enabled:
             return [EnrichmentResult(r.person_id, "error", error=status.reason) for r in requests]
         urls = list(dict.fromkeys(classify_linkedin(r.linkedin_url).canonical_url for r in requests))
-        path = f"/acts/{self.actor_id.replace('/', '~')}/runs"
-        if self.monthly_budget is not None:
-            path += f"?maxTotalChargeUsd={self.estimate_cost(len(urls)):g}"
+        path = f"/acts/{self.actor_id.replace('/', '~')}/runs?maxTotalChargeUsd={self.estimate_cost(len(urls)):g}"
         try:
             run = self._call("POST", path, self._render_input(urls))
         except (urllib.error.URLError, OSError, ValueError) as exc:
@@ -459,7 +457,7 @@ def budget_check(conn, provider: PersonEnrichmentProvider, count: int) -> tuple[
     monthly = getattr(provider, "monthly_budget", None)
     if monthly is not None:
         spent = usage_window(conn, provider.name, month_start)["cost_usd"]
-        if spent + provider.estimate_cost(count) > monthly:
+        if monthly == 0 or spent + provider.estimate_cost(count) > monthly:
             return False, f"monthly budget reached (${spent:.2f}/${monthly:.2f})"
     max_runs = getattr(provider, "max_concurrent", None)
     if max_runs is not None:
@@ -481,12 +479,14 @@ def record_usage(conn, provider: str, operation: str, *, units: int = 1, cost_us
     )
 
 
-def _reserve_apify_run(conn, provider, run_id: str, count: int, job_id: str) -> None:
+def _reserve_apify_run(conn, provider, run_id: str, urls: set[str], job_id: str) -> None:
+    estimated = provider.estimate_cost(len(urls))
     conn.execute(
         "INSERT INTO provider_usage(usage_id,provider,operation,units,cost_usd,occurred_at,job_id,detail_json) "
         "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(usage_id) DO NOTHING",
-        (stable_id("apify", run_id), "apify", "profile_lookup", count, provider.estimate_cost(count),
-         utc_now(), job_id, dumps({"run_id": run_id, "cost_state": "estimated"})),
+        (stable_id("apify", run_id), "apify", "profile_lookup", len(urls), estimated,
+         utc_now(), job_id, dumps({"run_id": run_id, "cost_state": "estimated",
+                                  "targets": sorted(content_hash(url)[:24] for url in urls)})),
     )
 
 
@@ -495,12 +495,15 @@ def _reconcile_apify_run(conn, run_id: str, results: list[EnrichmentResult], job
         return
     # Existing in-flight single-profile runs may predate the reservation.
     # A zero-unit upsert adds their missing cost without counting them twice.
+    usage_id = stable_id("apify", run_id)
+    existing = conn.execute("SELECT detail_json FROM provider_usage WHERE usage_id=?", (usage_id,)).fetchone()
+    detail = loads(existing["detail_json"], {}) if existing else {}
+    detail.update(run_id=run_id, cost_state="reported")
     conn.execute(
         "INSERT INTO provider_usage(usage_id,provider,operation,units,cost_usd,occurred_at,job_id,detail_json) "
         "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(usage_id) DO UPDATE SET "
         "cost_usd=excluded.cost_usd, detail_json=excluded.detail_json",
-        (stable_id("apify", run_id), "apify", "profile_lookup", 0, sum(r.cost_usd for r in results),
-         utc_now(), job_id, dumps({"run_id": run_id, "cost_state": "reported"})),
+        (usage_id, "apify", "profile_lookup", 0, sum(r.cost_usd for r in results), utc_now(), job_id, dumps(detail)),
     )
 
 
@@ -607,7 +610,7 @@ def run_enrichment(conn, person_id: str, *, provider: PersonEnrichmentProvider |
         _set_state(conn, person_id, provider.name, "running")
         results = provider.submit([request])
         if isinstance(provider, ApifyLinkedInProvider) and results and results[0].status == "pending":
-            _reserve_apify_run(conn, provider, results[0].external_run_id, 1, job_id)
+            _reserve_apify_run(conn, provider, results[0].external_run_id, {request.linkedin_url}, job_id)
         elif not isinstance(provider, ApifyLinkedInProvider):
             record_usage(conn, provider.name, "profile_lookup", units=1,
                          cost_usd=sum(r.cost_usd for r in results), job_id=job_id, detail={"person_id": person_id})
@@ -679,7 +682,7 @@ def start_apify_batch(conn, provider: ApifyLinkedInProvider, person_id: str, job
         # every person's retries at once.
         return _apply_enrichment_result(conn, provider.name, result, row, settings.get(conn, "enrichment"))
     run_id = result.external_run_id
-    _reserve_apify_run(conn, provider, run_id, len(urls), job_id)
+    _reserve_apify_run(conn, provider, run_id, urls, job_id)
     for request in requests:
         _set_state(conn, request.person_id, provider.name, "running", external_run_id=run_id)
     for peer in peers:

@@ -2895,6 +2895,14 @@ function MandateEditorPage({ id, member }) {
 
 /* -------------------------------------------------------------- analytics */
 
+const PAID_PROVIDER_LABELS = {
+  apify: "Apify",
+  legacy_claude: "Claude diligence",
+  intel_claude: "Intel Claude",
+  crunchbase: "Crunchbase",
+};
+const SPEND_USD = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 });
+
 export function Analytics() {
   const [cohort, setCohort] = useState(90);
   const [calType, setCalType] = useState("company");
@@ -2903,13 +2911,11 @@ export function Analytics() {
   const calibration = useIntel(`/api/intel/analytics/calibration?entity_type=${calType}&score_kind=${calKind}`);
   const signalsState = useIntel(`/api/intel/analytics/signals?entity_type=${calType}`);
   const agreement = useIntel("/api/intel/analytics/agreement");
-  const sources = useIntel("/api/intel/analytics/sources");
-  const cost = useIntel("/api/intel/analytics/cost");
-  const overview = useIntel("/api/intel/overview");
+  const sources = useIntel(`/api/intel/analytics/sources?cohort_days=${cohort}`);
+  const spend = useIntel("/api/intel/analytics/spend");
   const signalLabel = useSignalLabels();
   const top = funnel.data?.stages?.[0]?.count || 0;
   const a = agreement.data;
-  const k = cost.data;
   return (
     <>
       <PageHead eyebrow="Measure" title="Analytics"
@@ -2970,41 +2976,58 @@ export function Analytics() {
           </Loaded>
         </Panel>
       </div>
-      <h2 className="section-title">Team, sources and cost</h2>
+      <h2 className="section-title">Reviewer agreement</h2>
       <div className="stat-grid">
         <Stat label="Entities with 2+ reviews" value={a ? fmtNum(a.entities_with_multiple_reviews) : "—"} />
         <Stat label="Reviewer pairs" value={a ? fmtNum(a.pairs) : "—"} />
         <Stat label="Agreement" value={a && has(a.agreement_rate) ? pct(a.agreement_rate) : "—"} note="Positive vs not, across reviewer pairs" />
-        <Stat label={`Provider + LLM spend · ${k?.days || 90} days`} value={k ? usd(k.cost_usd) : "—"} />
-        <Stat label="Qualified opportunities" value={k ? fmtNum(k.qualified_opportunities) : "—"} />
-        <Stat label="Cost per qualified" value={k && has(k.cost_per_qualified_usd) ? usd(k.cost_per_qualified_usd) : "—"} />
       </div>
-      <div className="grid-halves">
-        <Panel title="Opportunity quality by discovery source">
-          <Loaded state={sources}>
-            {(data) => (
-              <SimpleTable head={["Source", "Companies", "Evaluated", "Positive", "Rate"]} empty="No sources yet." rows={(data.rows || []).map((s) => (
+      <Panel title="Discovery sources"
+        subtitle={`Companies first seen in the last ${cohort} days count once per source. Shortlisted companies match a current mandate and received a positive investor verdict.`}>
+        <Loaded state={sources}>
+          {(data) => (
+            <SimpleTable head={["Source", "Companies", "Thesis matches", "Match rate", "Evaluated", "Positive reviews", "Shortlisted"]}
+              empty="No companies from discovery sources in this cohort." rows={(data.rows || []).map((s) => (
                 <tr key={s.provider}>
-                  <td className="primary-text">{humanize(s.provider)}</td><td className="num">{fmtNum(s.companies)}</td><td className="num">{fmtNum(s.evaluated)}</td>
-                  <td className="num">{fmtNum(s.positive)}</td><td className="num">{has(s.positive_rate_of_evaluated) ? pct(s.positive_rate_of_evaluated) : "—"}</td>
+                  <td className="primary-text">{humanize(s.provider)}</td>
+                  <td className="num">{fmtNum(s.companies)}</td><td className="num">{fmtNum(s.eligible)}</td>
+                  <td className="num">{pct(s.match_rate)}</td><td className="num">{fmtNum(s.evaluated)}</td>
+                  <td className="num">{fmtNum(s.positive)}
+                    {has(s.positive_rate_of_evaluated) && <div className="secondary-text">{pct(s.positive_rate_of_evaluated)} of reviewed</div>}
+                  </td>
+                  <td className="num">{fmtNum(s.shortlisted)}</td>
                 </tr>
               ))} />
-            )}
-          </Loaded>
-        </Panel>
-        <Panel title="Provider usage" subtitle="Last 30 days">
-          <Loaded state={overview}>
-            {(data) => (
-              <SimpleTable head={["Provider", "Operation", "Units", "Calls", "Cost"]} empty="No paid provider usage recorded." rows={(data.providers || []).map((p, i) => (
-                <tr key={i}>
-                  <td className="primary-text">{p.provider}</td><td>{humanize(p.operation)}</td><td className="num">{fmtNum(p.units)}</td>
-                  <td className="num">{fmtNum(p.calls)}</td><td className="num">{usd(p.cost_usd)}</td>
+          )}
+        </Loaded>
+      </Panel>
+      <Panel title="Paid provider usage" subtitle="Last 30 days across this installation. Repeats include scheduled refreshes. Unpriced usage has no recorded dollar amount.">
+        <Loaded state={spend}>
+          {(data) => (
+            <SimpleTable head={["Provider", "Usage", "Repeated", "Reported", "Estimated", "Unpriced", "Limits"]}
+              rows={(data.rows || []).map((p) => (
+                <tr key={p.provider}>
+                  <td><span className="primary-text">{PAID_PROVIDER_LABELS[p.provider]}</span>
+                    <div className="secondary-text">{p.configured ? "Configured" : "Off or unavailable"}</div>
+                  </td>
+                  <td className="num">{has(p.units) ? `${fmtNum(p.units)} ${p.unit}` : "—"}
+                    {p.provider === "apify" && <div className="secondary-text">{fmtNum(p.calls)} actor runs</div>}
+                  </td>
+                  <td className="num">{has(p.repeat_units) ? fmtNum(p.repeat_units) : "—"}
+                    {p.tracked_units > 0 && <div className="secondary-text">of {fmtNum(p.tracked_units)} tracked</div>}
+                  </td>
+                  <td className="num">{has(p.reported_usd) ? SPEND_USD.format(p.reported_usd) : "—"}</td>
+                  <td className="num">{has(p.estimated_usd) ? SPEND_USD.format(p.estimated_usd) : "—"}</td>
+                  <td className="num">{has(p.unpriced_units) ? fmtNum(p.unpriced_units) : "—"}</td>
+                  <td>{fmtNum(p.daily_limit)} {p.unit}/day
+                    {has(p.hourly_limit) && <div className="secondary-text">{fmtNum(p.hourly_limit)} {p.unit}/hour</div>}
+                    {has(p.monthly_limit_usd) && <div className="secondary-text">{usd(p.monthly_limit_usd)}/month</div>}
+                  </td>
                 </tr>
               ))} />
-            )}
-          </Loaded>
-        </Panel>
-      </div>
+          )}
+        </Loaded>
+      </Panel>
     </>
   );
 }

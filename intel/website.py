@@ -879,59 +879,74 @@ def deep_crawl_company(conn, company_id: str, *, fetcher: Fetcher | None = None,
 
 # --------------------------------------------------------------- prioritising
 
-def crawl_priority(conn, company: dict[str, Any], config: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Configurable deep-crawl priority with its component breakdown."""
-    config = config or settings.get(conn, "deep_crawl")
+_LATEST_CRAWL = (
+    "LEFT JOIN website_crawls last ON last.crawl_id=("
+    "SELECT w.crawl_id FROM website_crawls w WHERE w.company_id=c.company_id "
+    "ORDER BY w.created_at DESC, w.crawl_id LIMIT 1) "
+)
+_CURRENT_MANDATE = (
+    "FROM mandate_evaluations me JOIN mandates m ON m.mandate_id=me.mandate_id "
+    "JOIN mandate_versions v ON v.mandate_id=m.mandate_id AND v.version=m.current_version "
+    "WHERE me.entity_type='company' AND me.entity_id=c.company_id AND me.is_latest=1 "
+    "AND m.active=1 AND m.archived=0 AND me.mandate_version_id=v.mandate_version_id"
+)
+
+
+def _crawl_inputs(conn, candidates_sql, params):
+    return conn.execute(
+        f"WITH candidates AS ({candidates_sql}) SELECT c.*, "
+        f"(SELECT MAX(me.thesis_fit) {_CURRENT_MANDATE} AND me.eligibility<>'ineligible') AS max_fit, "
+        f"(SELECT COUNT(*) {_CURRENT_MANDATE} "
+        "AND me.eligibility IN ('eligible','needs_more_information')) AS mandate_matches, "
+        "EXISTS (SELECT 1 FROM company_people cp WHERE cp.company_id=c.company_id) AS has_team, "
+        "(SELECT COUNT(*) FROM collection_items ci WHERE ci.entity_type='company' AND ci.entity_id=c.company_id) + "
+        "(SELECT COUNT(*) FROM investor_evaluations e WHERE e.entity_type='company' AND e.entity_id=c.company_id "
+        "AND e.verdict IN ('strong_opportunity','worth_outreach','needs_research','monitor')) AS investor_interest "
+        "FROM candidates c ORDER BY c.created_at DESC, c.company_id",
+        params,
+    ).fetchall()
+
+
+def _calculate_crawl_priority(company, inputs, config):
     weights = config["weights"]
     facts = company.get("facts") or loads(company.get("facts_json"), {})
     legacy = (facts.get("legacy_screening") or {}).get("fit_score")
-    mandate_rows = conn.execute(
-        "SELECT me.eligibility,me.thesis_fit FROM mandate_evaluations me JOIN mandates m ON m.mandate_id=me.mandate_id "
-        "JOIN mandate_versions v ON v.mandate_id=m.mandate_id AND v.version=m.current_version "
-        "WHERE me.entity_type='company' AND me.entity_id=? AND me.is_latest=1 AND m.active=1 AND m.archived=0 "
-        "AND me.mandate_version_id=v.mandate_version_id",
-        (company["company_id"],),
-    ).fetchall()
-    fits = [float(r["thesis_fit"]) for r in mandate_rows
-            if r["thesis_fit"] is not None and r["eligibility"] != "ineligible"]
-    if fits:
-        relevance = max(fits) / 100.0
+    if inputs["max_fit"] is not None:
+        relevance = float(inputs["max_fit"]) / 100.0
     elif legacy is not None:
         relevance = float(legacy) / 100.0
     else:
         relevance = 0.5  # unknown relevance is neutral, not low
     age = age_days(company.get("first_observed_at") or company.get("created_at"))
     freshness = 0.5 ** ((age or 0) / 30.0)
-    team = int(conn.execute("SELECT count(*) AS n FROM company_people WHERE company_id=?",
-                            (company["company_id"],)).fetchone()["n"])
-    interest = int(conn.execute(
-        "SELECT count(*) AS n FROM collection_items WHERE entity_type='company' AND entity_id=?",
-        (company["company_id"],)).fetchone()["n"]) + int(conn.execute(
-        "SELECT count(*) AS n FROM investor_evaluations WHERE entity_type='company' AND entity_id=? "
-        "AND verdict IN ('strong_opportunity','worth_outreach','needs_research','monitor')",
-        (company["company_id"],)).fetchone()["n"])
-    eligible = sum(1 for r in mandate_rows if r["eligibility"] in {"eligible", "needs_more_information"})
     components = {
         "relevance": round(relevance, 3),
         "freshness": round(freshness, 3),
         "data_gap": round(1.0 - float(company.get("data_completeness") or 0), 3),
-        "founder_gap": 1.0 if team == 0 else 0.3,
-        "investor_interest": min(1.0, interest / 3.0),
-        "mandate_matches": min(1.0, eligible / 2.0),
+        "founder_gap": 0.3 if inputs["has_team"] else 1.0,
+        "investor_interest": min(1.0, inputs["investor_interest"] / 3.0),
+        "mandate_matches": min(1.0, inputs["mandate_matches"] / 2.0),
     }
     score = sum(float(weights.get(k, 0)) * v for k, v in components.items())
-    last = conn.execute(
-        "SELECT status, finished_at, created_at FROM website_crawls WHERE company_id=? ORDER BY created_at DESC LIMIT 1",
-        (company["company_id"],),
-    ).fetchone()
     blocked_reason = ""
-    if last:
-        since = age_days(last["finished_at"] or last["created_at"])
-        if last["status"] in {"running", "queued"}:
+    if inputs["crawl_status"]:
+        since = age_days(inputs["crawl_finished_at"] or inputs["crawl_created_at"])
+        if inputs["crawl_status"] in {"running", "queued"}:
             blocked_reason = "crawl_in_progress"
         elif since is not None and since < float(config["refresh_days"]):
             blocked_reason = "recently_crawled"
     return {"priority": round(score, 4), "components": components, "blocked_reason": blocked_reason}
+
+
+def crawl_priority(conn, company: dict[str, Any], config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Configurable deep-crawl priority with its component breakdown."""
+    config = config or settings.get(conn, "deep_crawl")
+    [inputs] = _crawl_inputs(
+        conn, "SELECT c.company_id, '' AS created_at, last.status AS crawl_status, last.finished_at AS crawl_finished_at, "
+        f"last.created_at AS crawl_created_at FROM (SELECT CAST(? AS TEXT) AS company_id) c {_LATEST_CRAWL}",
+        (company["company_id"],),
+    )
+    return _calculate_crawl_priority(company, inputs, config)
 
 
 def select_crawl_candidates(conn, *, limit: int = 50, seed: str | None = None) -> list[dict[str, Any]]:
@@ -944,19 +959,20 @@ def select_crawl_candidates(conn, *, limit: int = 50, seed: str | None = None) -
     """
     config = settings.get(conn, "deep_crawl")
     cutoff = (datetime.now(timezone.utc) - timedelta(days=float(config["refresh_days"]))).isoformat().replace("+00:00", "Z")
-    rows = conn.execute(
-        "SELECT c.* FROM companies c LEFT JOIN website_crawls last ON last.crawl_id=("
-        "SELECT w.crawl_id FROM website_crawls w WHERE w.company_id=c.company_id ORDER BY w.created_at DESC LIMIT 1) "
+    rows = _crawl_inputs(
+        conn, "SELECT c.company_id, c.primary_domain, c.facts_json, c.created_at, c.first_observed_at, "
+        "c.data_completeness, last.status AS crawl_status, last.finished_at AS crawl_finished_at, "
+        f"last.created_at AS crawl_created_at FROM companies c {_LATEST_CRAWL}"
         "WHERE c.status='active' AND c.primary_domain<>'' AND (last.crawl_id IS NULL OR "
         "(last.status NOT IN ('running','queued') AND COALESCE(NULLIF(last.finished_at,''),last.created_at)<?)) "
-        "ORDER BY c.created_at DESC LIMIT ?",
+        "ORDER BY c.created_at DESC, c.company_id LIMIT ?",
         (cutoff, max(limit * 20, 200)),
-    ).fetchall()
+    )
     above: list[dict[str, Any]] = []
     below: list[dict[str, Any]] = []
     for row in rows:
         company = dict(row)
-        prio = crawl_priority(conn, company, config)
+        prio = _calculate_crawl_priority(company, row, config)
         if prio["blocked_reason"]:
             continue
         item = {"company_id": company["company_id"], "domain": company["primary_domain"], **prio}
