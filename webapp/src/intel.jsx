@@ -2903,6 +2903,10 @@ const PAID_PROVIDER_LABELS = {
 };
 const SPEND_USD = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 });
 
+function formatUsage(count, unit) {
+  return `${fmtNum(count)} ${count === 1 ? unit.slice(0, -1) : unit}`;
+}
+
 export function Analytics() {
   const [cohort, setCohort] = useState(90);
   const [calType, setCalType] = useState("company");
@@ -3010,8 +3014,8 @@ export function Analytics() {
                   <td><span className="primary-text">{PAID_PROVIDER_LABELS[p.provider]}</span>
                     <div className="secondary-text">{p.configured ? "Configured" : "Off or unavailable"}</div>
                   </td>
-                  <td className="num">{has(p.units) ? `${fmtNum(p.units)} ${p.unit}` : "—"}
-                    {p.provider === "apify" && <div className="secondary-text">{fmtNum(p.calls)} actor runs</div>}
+                  <td className="num">{has(p.units) ? formatUsage(p.units, p.unit) : "—"}
+                    {p.provider === "apify" && <div className="secondary-text">{formatUsage(p.calls, "actor runs")}</div>}
                   </td>
                   <td className="num">{has(p.repeat_units) ? fmtNum(p.repeat_units) : "—"}
                     {p.tracked_units > 0 && <div className="secondary-text">of {fmtNum(p.tracked_units)} tracked</div>}
@@ -3019,8 +3023,8 @@ export function Analytics() {
                   <td className="num">{has(p.reported_usd) ? SPEND_USD.format(p.reported_usd) : "—"}</td>
                   <td className="num">{has(p.estimated_usd) ? SPEND_USD.format(p.estimated_usd) : "—"}</td>
                   <td className="num">{has(p.unpriced_units) ? fmtNum(p.unpriced_units) : "—"}</td>
-                  <td>{fmtNum(p.daily_limit)} {p.unit}/day
-                    {has(p.hourly_limit) && <div className="secondary-text">{fmtNum(p.hourly_limit)} {p.unit}/hour</div>}
+                  <td>{formatUsage(p.daily_limit, p.unit)}/day
+                    {has(p.hourly_limit) && <div className="secondary-text">{formatUsage(p.hourly_limit, p.unit)}/hour</div>}
                     {has(p.monthly_limit_usd) && <div className="secondary-text">{usd(p.monthly_limit_usd)}/month</div>}
                   </td>
                 </tr>
