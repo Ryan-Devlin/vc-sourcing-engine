@@ -82,15 +82,48 @@ class BatchState:
         }
 
 
+# Key for the in-flight batch in the runtime-control store.
+STATE_KEY = "claude_batch_state"
+
+
+def _shared_store(path: Path) -> bool:
+    """Keep the default state in Postgres whenever the runtime store is there.
+
+    Most hosts wipe a container's disk on every redeploy. A lost batch id
+    strands results that were already paid for and re-sends those domains, so
+    the state belongs with the rest of the durable data, not on local disk.
+    """
+    if Path(path) != BATCH_STATE:
+        return False
+    from db_backend import using_postgres
+    from runtime_control import RUNTIME_CONTROL_DATABASE_ENV_VAR
+
+    return using_postgres(RUNTIME_CONTROL_DATABASE_ENV_VAR)
+
+
+def _read_text(path: Path) -> str:
+    if _shared_store(path):
+        from runtime_control import read_schedule_state
+
+        stored = read_schedule_state(STATE_KEY)
+        if stored:
+            return stored
+        # A batch recorded on disk before the state moved: read it once; the
+        # next write goes to the database.
+    return Path(path).read_text(encoding="utf-8")
+
+
 def read_state(path: Path = BATCH_STATE) -> BatchState:
     """Load the in-flight batch, or an empty state.
 
-    A corrupt or unreadable file reads as empty rather than raising: the file
-    is worker bookkeeping, and a parse error must not take diligence down. The
-    cost of being wrong is one duplicate batch, not lost corpus data.
+    A corrupt or unreadable record reads as empty rather than raising: it is
+    worker bookkeeping, and a parse error must not take diligence down. The
+    cost of being wrong is one duplicate batch, not lost corpus data. A
+    database that cannot be reached does raise -- reading "no batch" then
+    would submit a second, paid one.
     """
     try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        raw = json.loads(_read_text(path))
     except (OSError, ValueError):
         return BatchState(domains={}, rows={}, screening_context={})
     if not isinstance(raw, dict):
@@ -110,6 +143,11 @@ def read_state(path: Path = BATCH_STATE) -> BatchState:
 
 
 def write_state(state: BatchState, path: Path = BATCH_STATE) -> None:
+    if _shared_store(path):
+        from runtime_control import write_schedule_state
+
+        write_schedule_state(STATE_KEY, json.dumps(state.to_dict()))
+        return
     atomic_write_json(Path(path), state.to_dict())
 
 

@@ -23,7 +23,7 @@ from common import (
     QUEUE_DB,
     STREAM_STATUS,
 )
-from db_backend import PostgresConnection, connect_postgres, using_postgres
+from db_backend import PostgresConnection, connect_postgres, is_missing_table, using_postgres
 from manual_truth_backup import list_manual_snapshots
 from model_evaluation import performance_metrics
 from rejection_cleanup import AI_SEARCH_DB, ZONE_DB
@@ -153,6 +153,28 @@ def _database_counts() -> dict[str, int]:
                     "SELECT count(*) AS total FROM manual_decisions"
                 ).fetchone()["total"]
             )
+    try:
+        _pipeline_counts(counts)
+    except Exception as exc:
+        # The pipeline worker creates its queue on first run.
+        if not is_missing_table(exc):
+            raise
+    for prefix, path, env_var, connect_fn in (
+        ("ai", AI_SEARCH_DB, AI_SEARCH_DATABASE_ENV_VAR, connect_ai_search),
+        ("zone", ZONE_DB, ZONE_UNIVERSE_DATABASE_ENV_VAR, connect_zone_universe),
+    ):
+        if not (using_postgres(env_var) or path.exists()):
+            continue
+        try:
+            _corpus_counts(counts, prefix, path, connect_fn)
+        except Exception as exc:
+            # Each crawler creates its corpus on first run.
+            if not is_missing_table(exc):
+                raise
+    return counts
+
+
+def _pipeline_counts(counts: dict) -> None:
     if using_postgres(PIPELINE_DATABASE_ENV_VAR):
         with _timed("pipeline connect+count"):
             conn = connect_postgres(read_only=True, env_var=PIPELINE_DATABASE_ENV_VAR)
@@ -172,47 +194,43 @@ def _database_counts() -> dict[str, int]:
             ):
                 if status in {"pending", "processing"}:
                     counts[f"pipeline_{status}"] = int(total)
-    for prefix, path, env_var, connect_fn in (
-        ("ai", AI_SEARCH_DB, AI_SEARCH_DATABASE_ENV_VAR, connect_ai_search),
-        ("zone", ZONE_DB, ZONE_UNIVERSE_DATABASE_ENV_VAR, connect_zone_universe),
-    ):
-        if not (using_postgres(env_var) or path.exists()):
-            continue
-        with _timed(f"{prefix}_search connect+count"), connect_fn(
-            path, read_only=True
-        ) as conn:
-            postgres = isinstance(conn, PostgresConnection)
-            counts[f"{prefix}_pages"] = int(
-                conn.execute("SELECT count(*) AS total FROM pages").fetchone()["total"]
+
+
+def _corpus_counts(counts: dict, prefix: str, path, connect_fn) -> None:
+    with _timed(f"{prefix}_search connect+count"), connect_fn(
+        path, read_only=True
+    ) as conn:
+        postgres = isinstance(conn, PostgresConnection)
+        counts[f"{prefix}_pages"] = int(
+            conn.execute("SELECT count(*) AS total FROM pages").fetchone()["total"]
+        )
+        if postgres:
+            # search_vector lives directly on the pages row, so there's
+            # no separate index table that could go out of sync with it
+            # -- "orphans" (an FTS5 shadow-table concept) can't occur.
+            counts[f"{prefix}_indexed"] = int(
+                conn.execute(
+                    "SELECT count(*) AS total FROM pages "
+                    "WHERE search_vector IS NOT NULL"
+                ).fetchone()["total"]
             )
-            if postgres:
-                # search_vector lives directly on the pages row, so there's
-                # no separate index table that could go out of sync with it
-                # -- "orphans" (an FTS5 shadow-table concept) can't occur.
-                counts[f"{prefix}_indexed"] = int(
-                    conn.execute(
-                        "SELECT count(*) AS total FROM pages "
-                        "WHERE search_vector IS NOT NULL"
-                    ).fetchone()["total"]
-                )
-                counts[f"{prefix}_orphans"] = 0
-            else:
-                counts[f"{prefix}_indexed"] = int(
-                    conn.execute(
-                        "SELECT count(*) AS total FROM page_search"
-                    ).fetchone()["total"]
-                )
-                counts[f"{prefix}_orphans"] = int(
-                    conn.execute(
-                        """
-                        SELECT count(*) AS total FROM page_search f
-                        LEFT JOIN pages p
-                          ON p.id=cast(f.page_id AS INTEGER)
-                        WHERE p.id IS NULL
-                        """
-                    ).fetchone()["total"]
-                )
-    return counts
+            counts[f"{prefix}_orphans"] = 0
+        else:
+            counts[f"{prefix}_indexed"] = int(
+                conn.execute(
+                    "SELECT count(*) AS total FROM page_search"
+                ).fetchone()["total"]
+            )
+            counts[f"{prefix}_orphans"] = int(
+                conn.execute(
+                    """
+                    SELECT count(*) AS total FROM page_search f
+                    LEFT JOIN pages p
+                      ON p.id=cast(f.page_id AS INTEGER)
+                    WHERE p.id IS NULL
+                    """
+                ).fetchone()["total"]
+            )
 
 
 def _timestamp_age_seconds(value: object) -> float | None:

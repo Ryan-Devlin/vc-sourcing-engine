@@ -1,0 +1,96 @@
+# Run the whole platform on one machine (a laptop or any server with Docker).
+#
+#   GLASSWING_ADMIN_PASSWORD=choose-one docker compose up -d
+#       Postgres, the web app (http://localhost:8000) and the intel worker.
+#   docker compose --profile discovery up -d
+#       Also the discovery crawlers: screening pipeline, zone, .AI, founder signals.
+#   docker compose run --rm digest
+#       The daily digest, from the host's cron.
+#
+# Settings come from .env (optional) and the shell; see .env.example and
+# docs/DEPLOYMENT.md. Everything durable is in the db-data volume.
+
+x-app: &app
+  build: .
+  image: sourcing-platform:local
+  restart: unless-stopped
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    # Pinned here so a .env copied from development cannot point the
+    # containers at local paths or local mode.
+    GLASSWING_RUNTIME_MODE: cloud
+    GLASSWING_DATA_ROOT: /app/data
+    GLASSWING_LOG_ROOT: /app/logs
+    DATABASE_URL: ${DATABASE_URL:-postgresql://sourcing:sourcing@db:5432/sourcing}
+    # Admin login stays off until this is set (the app refuses a built-in default).
+    GLASSWING_ADMIN_PASSWORD: ${GLASSWING_ADMIN_PASSWORD:-}
+    INTEL_SESSION_SECRET: ${INTEL_SESSION_SECRET:-}
+  volumes:
+    - app-data:/app/data
+    - app-logs:/app/logs
+  depends_on:
+    db:
+      condition: service_healthy
+
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: sourcing
+      POSTGRES_PASSWORD: sourcing
+      POSTGRES_DB: sourcing
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sourcing -d sourcing"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  web:
+    <<: *app
+    ports:
+      - "${WEB_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/healthz', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  intel-worker:
+    <<: *app
+    command: ["python", "-m", "intel.worker"]
+
+  pipeline-worker:
+    <<: *app
+    profiles: ["discovery"]
+    command: ["python", "continuous_pipeline.py"]
+
+  zone-worker:
+    <<: *app
+    profiles: ["discovery"]
+    command: ["python", "-m", "zone_universe.worker"]
+
+  ai-worker:
+    <<: *app
+    profiles: ["discovery"]
+    command: ["python", "-m", "ai_search.worker"]
+
+  founder-signals:
+    <<: *app
+    profiles: ["discovery"]
+    command: ["python", "founder_signals_worker.py"]
+
+  digest:
+    <<: *app
+    profiles: ["digest"]
+    restart: "no"
+    command: ["python", "daily_digest.py"]
+
+volumes:
+  db-data:
+  app-data:
+  app-logs:

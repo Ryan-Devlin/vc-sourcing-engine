@@ -137,9 +137,12 @@ def test_react_app_has_every_primary_page_and_no_streamlit_dependency():
 
 
 def test_production_entrypoint_is_fastapi():
+    # The image's default command serves the web app on $PORT; Railway's
+    # config adds the health check, and the Procfile covers buildpack hosts.
+    assert "uvicorn web_api:app --host 0.0.0.0 --port ${PORT:-8000}" in Path("Dockerfile").read_text(encoding="utf-8")
+    assert "web: " in Path("Procfile").read_text(encoding="utf-8") and "uvicorn web_api:app" in Path("Procfile").read_text(encoding="utf-8")
     railway = Path("railway.json").read_text(encoding="utf-8")
-    assert "uvicorn web_api:app" in railway
-    assert '"healthcheckPath": "/api/healthz"' in railway
+    assert '"healthcheckPath": "/api/healthz"' in railway and '"builder": "DOCKERFILE"' in railway
 
 
 def test_compiled_react_assets_exist():

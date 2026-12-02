@@ -246,8 +246,39 @@ async def _pipeline_window_scheduler():
             print(f"Pipeline window schedule deferred: {exc}", file=sys.stderr)
 
 
+def prepare_stores() -> list[str]:
+    """Create every store's tables now, not when its worker first runs.
+
+    On a fresh install, or one that does not run every worker, the dashboards
+    would otherwise query tables that do not exist yet. Each step only creates
+    what is missing, under the store's own migration lock, so concurrent
+    starts are safe. Returns the stores that could not be prepared.
+    """
+    from intel import db as intel_db
+    from runtime_control import read_schedule_state
+
+    steps = {
+        "screening": lambda: connect_store().close(),
+        "pipeline queue": lambda: connect_pipeline_db().close(),
+        ".AI corpus": lambda: ai_connect(AI_SEARCH_DB).close(),
+        "zone corpus": lambda: zone_connect(ZONE_UNIVERSE_DB).close(),
+        "intel": lambda: intel_db.connect().close(),
+        "runtime controls": lambda: read_schedule_state("automation"),
+    }
+    deferred = []
+    for name, step in steps.items():
+        try:
+            step()
+        except Exception as exc:
+            # Never fatal: the worker that owns the store creates it too.
+            deferred.append(name)
+            print(f"Preparing the {name} store deferred: {type(exc).__name__}: {exc}", file=sys.stderr)
+    return deferred
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    await asyncio.to_thread(prepare_stores)
     await asyncio.to_thread(reconcile_claude_routing)
     try:
         await asyncio.to_thread(recover_landscape_jobs)
@@ -426,8 +457,21 @@ class FounderSettingsUpdate(BaseModel):
     values: dict[str, object]
 
 
+def _deployed() -> bool:
+    """Running as a server (the container image sets GLASSWING_RUNTIME_MODE=cloud)."""
+    return os.getenv("GLASSWING_RUNTIME_MODE", "local").strip().lower() != "local"
+
+
 def _admin_password() -> str:
-    return os.getenv("GLASSWING_ADMIN_PASSWORD", "Glasswing")
+    """The admin password, or "" when admin login is off.
+
+    Local development keeps the built-in default. A deployed server never
+    does: anyone could guess it, and it also signs the session cookie.
+    """
+    configured = os.getenv("GLASSWING_ADMIN_PASSWORD", "")
+    if configured:
+        return configured
+    return "" if _deployed() else "Glasswing"
 
 
 def _session_token(expires: int) -> str:
@@ -438,6 +482,8 @@ def _session_token(expires: int) -> str:
 
 
 def _is_admin(request: Request) -> bool:
+    if not _admin_password():
+        return False
     token = request.cookies.get(ADMIN_COOKIE, "")
     try:
         expires_text, signature = token.split(".", 1)
@@ -727,6 +773,8 @@ def admin_login(update: LoginRequest, request: Request, response: Response):
     ]
     if len(failures) >= LOGIN_MAX_FAILURES:
         raise HTTPException(429, "Too many login attempts; try again shortly")
+    if not _admin_password():
+        raise HTTPException(503, "Admin login is off until GLASSWING_ADMIN_PASSWORD is set on this server.")
     if not hmac.compare_digest(update.password, _admin_password()):
         failures.append(now)
         _login_failures[client] = failures
@@ -1805,12 +1853,18 @@ def _execute_queued_claude(target: str, *, override_budget: bool = False) -> boo
 async def _claude_queue_worker() -> None:
     recover_claude_review_queue()
     while True:
-        # Everything off means everything: a paused platform spends no Claude
-        # credits. Queued reviews wait and run once automation resumes.
-        if not await asyncio.to_thread(automation_enabled):
+        try:
+            # Everything off means everything: a paused platform spends no
+            # Claude credits. Queued reviews wait and run once it resumes.
+            if not await asyncio.to_thread(automation_enabled):
+                await asyncio.sleep(30)
+                continue
+            queued = await asyncio.to_thread(claim_claude_review)
+        except Exception as exc:
+            # A database blip must not end this loop for the life of the process.
+            print(f"LLM review queue waiting for storage: {exc}", file=sys.stderr)
             await asyncio.sleep(30)
             continue
-        queued = await asyncio.to_thread(claim_claude_review)
         if queued:
             completed = await asyncio.to_thread(
                 _execute_queued_claude,
