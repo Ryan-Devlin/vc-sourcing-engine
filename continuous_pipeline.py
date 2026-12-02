@@ -20,6 +20,7 @@ import time
 import traceback
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import websockets
 from dotenv import load_dotenv
@@ -145,6 +146,11 @@ _last_claude_attempt = 0.0
 # in-flight task so it is not garbage collected mid-run and so a slow attempt
 # can never overlap itself.
 _claude_task: "asyncio.Task | None" = None
+
+def eastern_today() -> str:
+    """Today's America/New_York date: the calendar the daily counters use."""
+    return datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -641,7 +647,7 @@ def record_intake_daily(
     and subtracting it would silently eat a real earlier count.
     """
     stamp = utc_now()
-    today = day or stamp[:10]
+    today = day or eastern_today()
     rows = [("", int(observed or 0))]
     rows += [(str(reason), int(count or 0)) for reason, count in drops.items()]
     pending = [(reason, count) for reason, count in rows if count > 0]
@@ -667,7 +673,7 @@ def read_intake_daily(
     day: str = "",
 ) -> dict[str, dict[str, int]]:
     """One day's intake, as ``{source: {"": observed, reason: dropped}}``."""
-    today = day or utc_now()[:10]
+    today = day or eastern_today()
     out: dict[str, dict[str, int]] = {}
     for row in conn.execute(
         "SELECT source, reason, count FROM intake_daily WHERE day = ?",
@@ -1571,7 +1577,7 @@ def claude_attempted_without_verdict(
     return sorted(attempted - settled)
 
 
-def claude_allowance(conn: sqlite3.Connection) -> int:
+def claude_limits() -> tuple[int, int]:
     config = load_run_config()
     # CLAUDE_DAILY_LIMIT is a ceiling, not a default. The dashboard could
     # previously set anything up to 5000 and did -- it was sitting at 151 while
@@ -1584,7 +1590,11 @@ def claude_allowance(conn: sqlite3.Connection) -> int:
             int(config.get("claude_daily_limit", CLAUDE_DAILY_LIMIT)),
         ),
     )
-    hourly_limit = min(CLAUDE_HOURLY_LIMIT, daily_limit)
+    return min(CLAUDE_HOURLY_LIMIT, daily_limit), daily_limit
+
+
+def claude_allowance(conn: sqlite3.Connection) -> int:
+    hourly_limit, daily_limit = claude_limits()
     now = datetime.now(timezone.utc)
     hour_cutoff = (
         now - timedelta(hours=1)
@@ -1765,22 +1775,50 @@ def maybe_run_claude(batch_path: Path) -> int:
         command.extend(["--attempt-report", str(attempt_report)])
 
         completed_before = diligenced_domains()
+
+        def record_paid_calls() -> list[str]:
+            # Every call the classifier paid for counts against the daily cap
+            # and starts the domain's retry cooldown -- including when the run
+            # failed part-way. Uncounted calls on a failing run were re-bought
+            # every attempt interval with the cap never tripping. The
+            # classifier writes the report before each paid step.
+            # The report lists this run's new calls. Verdicts collected from an
+            # earlier batch were counted when that batch was submitted, so the
+            # store diff is only the fallback for a run that wrote no report.
+            try:
+                report = json.loads(attempt_report.read_text(encoding="utf-8"))
+                attempted = list(dict.fromkeys(
+                    stable_domain(domain) for domain in report.get("attempted_domains", [])
+                ))
+            except (OSError, ValueError, TypeError):
+                attempted = sorted(diligenced_domains() - completed_before)
+            attempted = [domain for domain in attempted if domain]
+            now = utc_now()
+            conn.executemany(
+                "INSERT INTO claude_calls(called_at, domain) VALUES (?, ?)",
+                [(now, domain) for domain in attempted],
+            )
+            conn.commit()
+            return attempted
+
         try:
             subprocess_logged(command)
         except subprocess.CalledProcessError as exc:
             # Claude is an optional enrichment stage. A Claude/API/model
             # failure must never cause screened domains to be retried or block
             # the queue.
+            paid = record_paid_calls()
             write_status(
                 claude_warning=(
                     "Claude diligence failed and was skipped. "
                     "Python screening is continuing. "
-                    f"Exit code: {exc.returncode}."
+                    f"Exit code: {exc.returncode}. {len(paid)} paid call(s) counted."
                 ),
                 updated_at=utc_now(),
             )
-            return 0
+            return len(paid)
         except Exception as exc:
+            paid = record_paid_calls()
             write_status(
                 claude_warning=(
                     "Claude diligence was skipped because of "
@@ -1788,30 +1826,9 @@ def maybe_run_claude(batch_path: Path) -> int:
                 )[:500],
                 updated_at=utc_now(),
             )
-            return 0
+            return len(paid)
 
-        now = utc_now()
-        domains = sorted(diligenced_domains() - completed_before)
-        attempted_domains = domains
-        try:
-            report = json.loads(attempt_report.read_text(encoding="utf-8"))
-            attempted_domains = list(dict.fromkeys(
-                stable_domain(domain)
-                for domain in report.get("attempted_domains", [])
-                if stable_domain(domain)
-            ))
-        except (OSError, ValueError, TypeError):
-            pass
-
-        conn.executemany(
-            "INSERT INTO claude_calls(called_at, domain) VALUES (?, ?)",
-            [
-                (now, domain)
-                for domain in attempted_domains
-                if domain
-            ],
-        )
-        conn.commit()
+        attempted_domains = record_paid_calls()
         # Master/local Investable-by-Claude views are a downstream
         # convenience export, not the diligence result itself -- a failure
         # here must never make a real Claude call look like it didn't

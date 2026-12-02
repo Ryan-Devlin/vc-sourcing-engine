@@ -51,8 +51,7 @@ mkdir -p logs data/filtered data/llm data/manual data/raw
 
 if ! "$PYTHON" -m py_compile \
   web_api.py \
-  main.py dashboard.py pages/ai_search.py pages/zone_universe.py \
-  pages/system_health.py continuous_pipeline.py filter.py collector.py \
+  continuous_pipeline.py filter.py collector.py \
   common.py claude_classifier.py diligence_logic.py \
   classification_store.py manual_truth_backup.py model_evaluation.py \
   runtime_control.py worker_supervisor.py health_monitor.py training_data.py; then

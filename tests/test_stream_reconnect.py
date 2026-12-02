@@ -7,7 +7,6 @@ class StreamReconnectTests(unittest.TestCase):
         self.pipeline = Path("continuous_pipeline.py").read_text(
             encoding="utf-8"
         )
-        self.dashboard = Path("dashboard.py").read_text(encoding="utf-8")
 
     def test_busy_listener_does_not_enforce_pong_deadline(self):
         self.assertIn("ping_interval=20", self.pipeline)
@@ -25,13 +24,6 @@ class StreamReconnectTests(unittest.TestCase):
         )[0]
         self.assertNotIn('stage="listening"', listener)
         self.assertNotIn('stage="reconnecting"', listener)
-
-    def test_reconnect_is_not_presented_as_pipeline_crash(self):
-        self.assertIn(
-            'connection_state in {"connecting", "reconnecting"}',
-            self.dashboard,
-        )
-        self.assertIn("reconnecting automatically", self.dashboard)
 
     def test_listener_refreshes_extensions_instead_of_caching_forever(self):
         # listener() is created once per container lifetime (main() never

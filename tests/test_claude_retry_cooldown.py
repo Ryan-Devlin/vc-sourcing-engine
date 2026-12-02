@@ -12,6 +12,7 @@ on 2026-08-24, 116 calls reached 66 companies, and on 2026-08-20, 181 calls
 reached 100.
 """
 
+import os
 import sqlite3
 import subprocess
 import sys
@@ -90,6 +91,10 @@ def test_the_builder_honours_the_exclusion(tmp_path):
     file path to a subprocess and a typo in either half is silent."""
     exclude = tmp_path / "skip.txt"
     exclude.write_text("SkipMe.ai\n\nother.ai\n")
+    from classification_store import connect_store
+
+    database = tmp_path / "classifications.sqlite3"
+    connect_store(database).close()
     result = subprocess.run(
         [
             sys.executable,
@@ -99,6 +104,8 @@ def test_the_builder_honours_the_exclusion(tmp_path):
             "--exclude", str(exclude),
         ],
         cwd=ROOT, capture_output=True, text=True, timeout=300,
+        env={**os.environ, "GLASSWING_CLASSIFICATION_DB": str(database),
+             "CLASSIFICATION_DATABASE_URL": "", "PIPELINE_DATABASE_URL": ""},
     )
     # 2 means "no candidates", which is the expected outcome at score 999 --
     # what matters is that --exclude is accepted rather than erroring out.

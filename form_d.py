@@ -10,6 +10,7 @@ import time
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from typing import Any
 
 from classification_store import connect_store
@@ -21,6 +22,7 @@ USER_AGENT = os.getenv(
     "Glasswing Ventures sourcing@glasswing.vc",
 ).strip()
 MAX_TARGET_RAISE = int(os.getenv("FORM_D_MAX_TARGET_RAISE", "15000000"))
+SCREEN_VERSION = "startup-sourcing-v2"
 _SEC_LOCK = threading.Lock()
 _LAST_REQUEST = 0.0
 _DOMAIN_RESOLUTION_LIMIT = 10
@@ -99,6 +101,75 @@ def _integer(value: str) -> int:
         return 0
 
 
+def _flag(value: Any) -> bool:
+    return str(value).strip().lower() in {"true", "1", "yes", "y"}
+
+
+def _filing_flags(form: ET.Element) -> dict[str, Any]:
+    return {
+        "pooled_fund": any(_flag(_text(form, key)) for key in ("isPooledInvestmentFundType", "isPooledInvestmentFund")),
+        "fund_type": _text(form, "investmentFundType"),
+        "registered_investment_company": _flag(_text(form, "is40Act")),
+        "issuer_year": _text(form, "yearWithinFiveYears") or _text(form, "yearOfInc"),
+        "within_five_years": _flag(_text(form, "withinFiveYears")),
+        "equity": _flag(_text(form, "isEquityType")),
+        "debt": _flag(_text(form, "isDebtType")),
+        "acquisition_right": _flag(_text(form, "isOptionToAcquireType")) or _flag(_text(form, "isSecurityToBeAcquiredType")),
+        "other_security": _text(form, "descriptionOfOtherType"),
+        "amendment": _flag(_text(form, "isAmendment")) or _text(form, "submissionType").upper() == "D/A",
+        "business_combination": _flag(_text(form, "isBusinessCombinationTransaction")),
+    }
+
+
+def startup_filing_rejection(row: dict[str, Any]) -> str:
+    """Require operating, recent-incorporation and offering evidence."""
+    if not re.fullmatch(r"\d{1,10}", str(row.get("cik") or "").strip().lstrip("0")):
+        return "missing_cik"
+    if row.get("bucket") == "denied":
+        return str(row.get("reason") or "legacy_denied")
+    _, bucket, reason = score_filing(row)
+    if bucket == "denied":
+        return reason
+    name = str(row.get("company_name", "")).lower()
+    entity = str(row.get("entity_type", "")).lower()
+    industry = str(row.get("industry", "")).lower()
+    if _flag(row.get("amendment")) or _flag(row.get("business_combination")):
+        return "amendment_or_business_combination"
+    if (re.search(r"\b(?:spv|feeder|syndicate|acquisition corp(?:oration)?|lp|llp|limited partnership)\b", f"{name} {entity}")
+            or re.search(r"\b(?:holdings?|capital partners|asset management|investment partners|opportunity zone)\b", name)):
+        return "investment_or_holding_vehicle"
+    if entity and not any(term in entity for term in ("corporation", "limited liability company", "llc", "cooperative")):
+        return "non_operating_entity_type"
+    if not entity and not re.search(r"\b(?:inc|incorporated|corp|corporation|llc|ltd|limited|plc)\b", name):
+        return "missing_operating_entity_type"
+    if (_flag(row.get("debt")) and not _flag(row.get("equity")) and not _flag(row.get("acquisition_right"))
+            and not re.search(r"\b(?:convertible|safe|future equity)\b", str(row.get("other_security", "")), re.I)):
+        return "debt_only"
+    filing_year = str(row.get("filing_date") or "")[:4]
+    issuer_year = str(row.get("issuer_year") or "")[:4]
+    if issuer_year.isdigit() and filing_year.isdigit():
+        if not 0 <= int(filing_year) - int(issuer_year) <= 5:
+            return "issuer_older_than_five_years"
+    elif not _flag(row.get("within_five_years")):
+        return "missing_recent_incorporation"
+    broad_industry = industry in {"", "other", "other industry", "other banking and financial services",
+                                  "banking and financial services", "other banking"}
+    if broad_industry and not stable_domain(row.get("domain", "")):
+        return "insufficient_operating_evidence"
+    if not (int(row.get("offering_amount") or 0) > 0 or int(row.get("amount_sold") or 0) > 0
+            or _flag(row.get("equity")) or _flag(row.get("acquisition_right"))):
+        return "insufficient_offering_evidence"
+    return ""
+
+
+def startup_filing_facts(row: dict[str, Any]) -> dict[str, Any]:
+    try:
+        raw = json.loads(row.get("raw_json") or "{}")
+    except (TypeError, ValueError):
+        raw = {}
+    return {**(raw if isinstance(raw, dict) else {}), **row}
+
+
 def score_filing(row: dict[str, Any]) -> tuple[int, str, str]:
     """Return a decisive bucket while treating missing facts as uncertainty."""
     industry = str(row.get("industry", "")).lower()
@@ -106,7 +177,8 @@ def score_filing(row: dict[str, Any]) -> tuple[int, str, str]:
     name = str(row.get("company_name", "")).lower()
     if not name.strip():
         return 0, "denied", "missing_issuer_identity"
-    pooled = str(row.get("pooled_fund", "")).lower() in {"true", "1", "yes"}
+    pooled = (_flag(row.get("pooled_fund")) or _flag(row.get("registered_investment_company"))
+              or bool(row.get("fund_type")))
     fund_named = bool(re.search(r"\bfunds?\b", name))
     if pooled or "investment fund" in industry or fund_named or any(
         term in f"{entity} {name}" for term in (
@@ -221,13 +293,40 @@ Issuers:
 
 
 def _resolve_and_queue_domains(conn) -> int:
-    candidates = [dict(row) for row in conn.execute(
-        "SELECT accession,company_name FROM form_d_filings "
+    rows = [startup_filing_facts(dict(row)) for row in conn.execute(
+        "SELECT * FROM form_d_filings "
         "WHERE bucket IN ('investable','review') AND domain='' AND domain_status='' "
         "ORDER BY filing_date DESC,score DESC LIMIT ?",
-        (_DOMAIN_RESOLUTION_LIMIT,),
+        (_DOMAIN_RESOLUTION_LIMIT * 8,),
     ).fetchall()]
+    candidates = []
+    for row in rows:
+        if startup_filing_rejection(row):
+            continue
+        domains = conn.execute(
+            "SELECT DISTINCT domain FROM form_d_filings WHERE cik=? AND domain<>'' "
+            "AND domain_status IN ('queued','matched_cik') LIMIT 2", (row["cik"],),
+        ).fetchall()
+        if len(domains) == 1:
+            conn.execute("UPDATE form_d_filings SET domain=?,domain_status='matched_cik',updated_at=? WHERE accession=?",
+                         (domains[0]["domain"], _now(), row["accession"]))
+        elif not domains:
+            candidates.append(row)
+    conn.commit()
+    if not _flag(os.getenv("FORM_D_PAID_DOMAIN_LOOKUP", "false")) or not os.getenv("ANTHROPIC_API_KEY", "").strip():
+        return 0
     if not candidates:
+        return 0
+    candidates = candidates[:_DOMAIN_RESOLUTION_LIMIT]
+    now = _now()
+    reservation = conn.execute(
+        "INSERT INTO form_d_state(key,value,updated_at) VALUES ('last_paid_lookup_day',?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at "
+        "WHERE form_d_state.value<>excluded.value",
+        (datetime.now(ZoneInfo("America/New_York")).date().isoformat(), now),
+    ).rowcount
+    conn.commit()
+    if not reservation:
         return 0
     try:
         resolved = resolve_official_domains(candidates)
@@ -296,8 +395,7 @@ def ingest_once() -> dict[str, int]:
                     "filing_url": link,
                     "industry": _text(form, "industryGroupType"),
                     "entity_type": _text(form, "entityType"),
-                    "pooled_fund": _text(form, "isPooledInvestmentFund"),
-                    "issuer_year": _text(form, "yearOfInc"),
+                    **_filing_flags(form),
                     "offering_amount": _integer(_text(form, "totalOfferingAmount")),
                     "amount_sold": _integer(_text(form, "totalAmountSold")),
                     "investors": _integer(_text(form, "totalNumberAlreadyInvested")),
@@ -320,21 +418,20 @@ def ingest_once() -> dict[str, int]:
             except Exception:
                 failed += 1
             time.sleep(0.11)
-        # Rules improve as production edge cases surface. Re-score the small,
-        # structured corpus on every pass so old decisions never go stale.
-        for existing in conn.execute(
-            "SELECT accession,raw_json FROM form_d_filings"
-        ).fetchall():
-            try:
-                facts = json.loads(str(existing["raw_json"] or "{}"))
-                score, bucket, reason = score_filing(facts)
-                conn.execute(
-                    "UPDATE form_d_filings SET score=?,bucket=?,reason=?,updated_at=? WHERE accession=?",
-                    (score, bucket, reason, _now(), existing["accession"]),
-                )
-            except (TypeError, ValueError, json.JSONDecodeError):
-                continue
-        conn.commit()
+        version = conn.execute("SELECT value FROM form_d_state WHERE key='screen_version'").fetchone()
+        if not version or version["value"] != SCREEN_VERSION:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_form_d_updated_accession ON form_d_filings(updated_at,accession)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_form_d_cik ON form_d_filings(cik)")
+            changed = []
+            for existing in conn.execute("SELECT * FROM form_d_filings").fetchall():
+                try:
+                    score, bucket, reason = score_filing(startup_filing_facts(dict(existing)))
+                    if (score, bucket, reason) != (existing["score"], existing["bucket"], existing["reason"]):
+                        changed.append((score, bucket, reason, _now(), existing["accession"]))
+                except (TypeError, ValueError):
+                    continue
+            conn.executemany("UPDATE form_d_filings SET score=?,bucket=?,reason=?,updated_at=? WHERE accession=?", changed)
+            _state(conn, "screen_version", SCREEN_VERSION)
         queued = _resolve_and_queue_domains(conn)
         result = {"received": len(entries), "added": added, "screened": screened, "failed": failed}
         result["domains_queued"] = queued

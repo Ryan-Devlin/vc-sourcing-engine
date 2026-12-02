@@ -224,3 +224,26 @@ class RowRoundTripTests(unittest.IsolatedAsyncioTestCase):
         client = FakeClient(FakeBatches(status="in_progress"))
         await cb.submit(client, [("a_ai", {})], rows={"a_ai": row}, path=self.path)
         self.assertEqual(cb.read_state(self.path).rows["a_ai"], row)
+
+    async def test_screening_context_survives_until_results_are_collected(self):
+        context = {
+            "format": "intel-screening-context/v1",
+            "mode": "mandate",
+            "mandate_version_id": "man_synthetic:v1",
+            "context_hash": "synthetic-hash",
+        }
+        batches = FakeBatches(status="ended", entries=[ok("a_ai")])
+        client = FakeClient(batches)
+        await cb.submit(
+            client,
+            [("a_ai", {})],
+            rows={"a_ai": {"domain": "a.ai"}},
+            screening_context=context,
+            path=self.path,
+        )
+        self.assertEqual(cb.read_state(self.path).screening_context, context)
+        _, _, status, _, collected_context = await cb.collect(
+            client, path=self.path, include_context=True
+        )
+        self.assertEqual(status, "ended")
+        self.assertEqual(collected_context, context)

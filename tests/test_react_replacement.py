@@ -2,18 +2,25 @@ from pathlib import Path
 
 
 def test_react_app_has_every_primary_page_and_no_streamlit_dependency():
-    source = Path("webapp/src/main.jsx").read_text(encoding="utf-8")
+    shell = Path("webapp/src/shell.jsx").read_text(encoding="utf-8")
+    source = Path("webapp/src/legacy.jsx").read_text(encoding="utf-8")
+    # Pipeline pages are tabs under "Pipeline monitors" in the shell's "More" menu.
     for label in (
-        "Home",
-        "CertStream Scraper",
-        "Form D Deal Flow",
-        "Domain Intake",
-        "Domain Crawler (.com, .app)",
-        "System Health",
+        "Pipeline monitors",
+        '["screening", "Screening"]',
+        '["certstream", "CertStream"]',
+        "SEC Form D",
+        "Domain intake",
+        "Domain crawler",
+        "System health",
     ):
-        assert label in source
-    assert "streamlit" not in source.lower()
-    for bucket in ("Investable", "Needs Review", "Hard Denied", "YES", "NO"):
+        assert label in shell
+    for page in ("legacy.HomePage", "legacy.CertStreamPage", "legacy.FormDPage", "legacy.SearchCorpusPage",
+                 "legacy.HealthPage"):
+        assert page in shell
+    for text in (shell, source, Path("webapp/src/main.jsx").read_text(encoding="utf-8")):
+        assert "streamlit" not in text.lower()
+    for bucket in ("Investable", "Needs review", "Hard denied", "Labelled YES", "Labelled NO"):
         assert bucket in source
     assert 'aria-label="Classification bucket"' not in source
     assert 'aria-label="Crawler bucket"' not in source
@@ -46,10 +53,10 @@ def test_react_app_has_every_primary_page_and_no_streamlit_dependency():
         # Not "Waiting to check": that read as a backlog when it is an 87-row
         # queue residue, while the number worth showing -- 84% of the delta
         # dropped below the priority ceiling before any request -- had no tile.
-        "Skipped — low priority",
+        "Skipped as low priority",
         "Domains checked",
         "Passed quick screen",
-        "Successfully scraped",
+        "Scraped",
         "Failed to reach",
     ):
         assert zone_metric in source
@@ -63,33 +70,34 @@ def test_react_app_has_every_primary_page_and_no_streamlit_dependency():
     # reconciliation step to stand in as the second-largest "loss".
     assert source.count("<FunnelTable funnel=") == 2
     # Reasons are detail on a step, not steps themselves.
-    assert "funnel-reasons" in source
+    assert "ops-reasons" in source
     assert "stage.reasons" in source
     assert "Deal-first mode · qualified-candidate storage only" not in source
     assert "controlCrawler" in source
     assert "function GlobalWorkerControls" in source
-    assert "<GlobalWorkerControls />" in source
+    # Worker controls sit above the pipeline pages that use them.
+    assert "<legacy.GlobalWorkerControls />" in shell
     assert "function FormDPage" in source
     assert "/api/form-d/control" in source
     assert '["formd", "Form D Deal Flow"' not in source
-    assert "formd: <FormDPage />" in source
+    assert "formd: () => <legacy.FormDPage />" in shell
     assert "sort=Recently%20detected" in source
     assert "<ClaudeTopPicks />" not in source
     assert "[502, 503, 504].includes(r.status)" in source
-    assert '`Meeting · ${meetingCount}`' in source
+    assert '["meeting", "Meeting", meetingCount]' in source
     assert 'sessionStorage.setItem("landscape_prefill", row.domain)' in source
     assert "Resume all" in source
     assert "Pause all" in source
-    assert "Send to Claude" in source
-    assert "Queued for Claude" in source
-    assert "Claude processing" in source
+    assert "Send to LLM" in source
+    assert "Queued for LLM review" in source
+    assert "LLM reviewing" in source
     assert "claude_queue_status" in source
     assert "Positive diligence signals" in source
     assert "GreenFlagTags" in source
     assert "/api/claude/review/" in source
     assert "sort.key, sort.direction" in source
-    assert "Claude calls per day" in source
-    assert "claude-tooltip" in source
+    assert "LLM review calls per day" in source
+    assert 'className="ops-tip" role="tooltip"' in source
     assert "Pause CertStream to unlock" in source
     assert "<RunFilters running={Boolean(desiredRunning)} />" in source
     assert "<CompaniesTable showRunScope={false} />" in source
@@ -100,13 +108,10 @@ def test_react_app_has_every_primary_page_and_no_streamlit_dependency():
     assert 'event.key.toLowerCase() === "r"' in source
     assert 'event.key.toLowerCase() === "t"' in source
     assert "Decisions save immediately and advance the queue" in source
-    assert "Keyboard {keyboardEnabled ? \"on\" : \"off\"}" in source
+    assert "Keyboard shortcuts {keyboardEnabled ? \"on\" : \"off\"}" in source
+    assert "aria-pressed={keyboardEnabled}" in source
     assert "if (!keyboardEnabled) return undefined" in source
-    assert "clamp-text" in source
-    assert "Claude’s strongest investment recommendations" in source
-    # Fetch enough candidates to backfill the eight-card view after tracked
-    # companies are moved out of the recommendation grid.
-    assert "/api/claude/top?limit=20" in source
+    assert "ops-clamp" in source
     # Background action refreshes must retain mounted content so the document
     # does not collapse and force the user's scroll position toward the top.
     assert "deals.loading && !deals.data" in source
@@ -117,14 +122,18 @@ def test_react_app_has_every_primary_page_and_no_streamlit_dependency():
     # page in stacked loading placeholders for several seconds.
     assert "window.setTimeout(load, 1000)" in source
     assert "<DeferredContent minHeight={420}>" in source
-    assert "Qualified new deal candidates" in source
+    assert "Qualified new candidates" in source
     assert "/api/corpus/zone/candidates?limit=25" in source
-    assert 'kind === "zone" ? [' in source
+    # The zone corpus keeps only retained companies, so it has no Hard denied tab.
+    assert 'tabs={kind === "zone" ? ZONE_BUCKET_TABS : BUCKET_TABS}' in source
+    assert 'const ZONE_BUCKET_TABS = BUCKET_TABS.filter(([id]) => id !== "denied");' in source
 
-    styles = Path("webapp/src/polish.css").read_text(encoding="utf-8")
-    assert "fonts.googleapis.com" not in styles
-    assert "@font-face" in styles
-    assert len(list(Path("webapp/src/fonts").glob("*.woff2"))) == 3
+    # Fonts are self-hosted (bundled npm packages), never fetched from Google.
+    styles = Path("webapp/src/theme.css").read_text(encoding="utf-8")
+    html = Path("webapp/index.html").read_text(encoding="utf-8")
+    assert "fonts.googleapis.com" not in styles + html
+    assert '@import "@fontsource-variable/inter";' in styles
+    assert '@import "@fontsource-variable/source-serif-4";' in styles
 
 
 def test_production_entrypoint_is_fastapi():
@@ -140,26 +149,25 @@ def test_compiled_react_assets_exist():
 
 
 def test_retired_search_ui_is_not_shipped():
-    source = Path("webapp/src/main.jsx").read_text(encoding="utf-8")
+    source = Path("webapp/src/legacy.jsx").read_text(encoding="utf-8")
     assert "function GlobalSearchPage()" not in source
     assert "/api/search" not in source
 
 
 def test_tables_render_only_one_negative_action():
-    source = Path("webapp/src/main.jsx").read_text(encoding="utf-8")
+    source = Path("webapp/src/legacy.jsx").read_text(encoding="utf-8")
     table = source.split("function Table(", 1)[1].split("\nfunction ", 1)[0]
     assert "onLabel(row, \"no\")" not in table
     assert "aria-label={`Reject ${row.domain}`}" in table
     assert table.count("onClick={() => onReject(row)}") == 1
-    assert table.count(">\n                      Reject\n") == 1
 
 
 def test_decision_modal_recovers_from_api_failure():
-    source = Path("webapp/src/main.jsx").read_text(encoding="utf-8")
+    source = Path("webapp/src/legacy.jsx").read_text(encoding="utf-8")
     modal = source.split("function LabelModal(", 1)[1].split("\nfunction ", 1)[0]
     assert "catch (requestError)" in modal
     assert "setSaving(false)" in modal
-    assert 'error && <p className="error inline-notice"' in modal
+    assert '<Notice tone="error">{error}</Notice>' in modal
 
 
 def test_the_company_table_can_track_a_company():
@@ -167,18 +175,20 @@ def test_the_company_table_can_track_a_company():
     the table on the home page could be labelled, rejected or sent to Claude --
     but not tracked, which is the one action that puts it in front of the team.
     """
-    source = Path("webapp/src/main.jsx").read_text(encoding="utf-8")
+    source = Path("webapp/src/legacy.jsx").read_text(encoding="utf-8")
     # The table renders it as an action of its own.
     assert "onTrack" in source
     assert source.count("onTrack={() => setRefresh") == 2, (
         "both company tables -- Classifications and the corpus views -- should "
         "offer it"
     )
-    # And it uses the in-cell style rather than the card one. card-track is
-    # absolutely positioned for a card corner, so in a table the button leaves
-    # its cell and the column renders empty.
-    assert 'className="track-inline"' in source
-    assert 'className="track"' not in source
+    # The old card style was absolutely positioned for a card corner, so in a
+    # table the button left its cell and the column rendered empty. The
+    # button is now an ordinary in-flow button everywhere.
+    track = source.split("function TrackButton(", 1)[1].split("\nfunction ", 1)[0]
+    assert "card-track" not in source
+    assert "position" not in track
+    assert 'className={`button small' in track
 
 
 def test_an_empty_table_still_shows_its_header():
@@ -187,12 +197,15 @@ def test_an_empty_table_still_shows_its_header():
     hours on a quiet table and it was stuck there permanently -- no sort, no
     filter, no way back without a reload.
     """
-    source = Path("webapp/src/main.jsx").read_text(encoding="utf-8")
+    source = Path("webapp/src/legacy.jsx").read_text(encoding="utf-8")
+    table = source.split("function Table(", 1)[1].split("\nfunction ", 1)[0]
     # No early return that skips the table entirely.
-    assert "if (!rows?.length) return" not in source
-    # The empty state is a row inside the body instead.
-    assert 'className="empty-row"' in source
-    assert "const empty = !rows?.length" in source
+    assert "if (!rows?.length) return" not in table
+    assert "const empty = !rows?.length" in table
+    # The header renders unconditionally and the empty state is a row in the body.
+    head, body = table.split("<tbody>", 1)
+    assert "<thead>" in head and "empty &&" not in head
+    assert "{empty && (" in body and "<tr>" in body.split("{empty && (", 1)[1][:80]
 
 
 def test_date_added_sorts_rather_than_filtering():
@@ -201,7 +214,7 @@ def test_date_added_sorts_rather_than_filtering():
     Ordering by the date makes "what came in recently" legible without hiding
     anything, and cannot get stuck.
     """
-    source = Path("webapp/src/main.jsx").read_text(encoding="utf-8")
+    source = Path("webapp/src/legacy.jsx").read_text(encoding="utf-8")
     assert '"Date added: newest first"' in source
     assert '"Date added: oldest first"' in source
     # And the window control is gone rather than sitting beside it.

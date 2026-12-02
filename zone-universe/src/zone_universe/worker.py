@@ -71,6 +71,15 @@ def scheduled_snapshot_day(now: datetime | None = None) -> str:
     return eastern.date().isoformat()
 
 
+def _intel_zone_bridge(tld: str, snapshot_day: str, added_path: str) -> dict:
+    """Hand the day's delta file to the venture-intelligence layer, if present."""
+    try:
+        from intel.zone_bridge import record_from_zone_worker
+    except Exception as exc:  # intel layer not deployed with this worker
+        return {"status": "skipped", "reason": f"intel unavailable: {type(exc).__name__}"}
+    return record_from_zone_worker(tld, snapshot_day, added_path)
+
+
 def snapshot_day_key(tld: str) -> str:
     """State key recording the day a single zone last imported successfully."""
     return f"last_czds_snapshot_day_{tld}"
@@ -275,6 +284,15 @@ async def download_scheduled_snapshots(conn, settings: Settings) -> bool:
                 )
                 continue
             set_state(conn, snapshot_day_key(tld), schedule_day)
+            # Zone first-seen dates for companies the intel store already
+            # tracks: one streaming pass over the day's additions, only
+            # matches are written. Isolated so it can never fail the import.
+            bridge = await asyncio.to_thread(
+                _intel_zone_bridge, tld, schedule_day,
+                str(result.get("delta_added_path") or ""),
+            )
+            if bridge.get("status") not in {"ok", "disabled", "skipped"}:
+                log_event(conn, "intel_zone_bridge", str(bridge)[:500], tld=tld)
             set_state(
                 conn,
                 "last_zone_import",

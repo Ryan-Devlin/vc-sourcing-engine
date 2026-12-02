@@ -154,6 +154,11 @@ from founder_signals import (
     update_candidate as update_founder_candidate,
     update_settings as update_founder_settings,
 )
+from intel.api import (
+    background_loop as intel_background_loop,
+    router as intel_router,
+    set_admin_checker as set_intel_admin_checker,
+)
 
 
 async def _founder_signals_scheduler():
@@ -188,6 +193,29 @@ async def _founder_signals_scheduler():
             await asyncio.to_thread(run_founder_job, job_id)
         except Exception as exc:
             print(f"Founder Signals scheduled collection deferred: {exc}", file=sys.stderr)
+
+async def _legacy_retention_scheduler():
+    """Once per Eastern day, after 3am: screening-store retention.
+
+    Reports what would be deleted (shown in Operations). Deletes only when
+    LEGACY_RETENTION_APPLY=true. Re-running the same day is harmless: the
+    report is recomputed and nothing new is due.
+    """
+    import legacy_retention
+
+    while True:
+        await asyncio.sleep(600)
+        try:
+            if not await asyncio.to_thread(automation_enabled):
+                continue
+            now = datetime.now(ZoneInfo("America/New_York"))
+            last = await asyncio.to_thread(legacy_retention.latest_report) or {}
+            if now.hour < 3 or last.get("eastern_day") == now.date().isoformat():
+                continue
+            await asyncio.to_thread(legacy_retention.run_daily)
+        except Exception as exc:
+            print(f"Screening retention deferred: {exc}", file=sys.stderr)
+
 
 async def _pipeline_window_scheduler():
     """Start the CertStream pipeline at 8am ET and stop it at 8pm ET, daily.
@@ -233,6 +261,9 @@ async def lifespan(_app: FastAPI):
         asyncio.create_task(_form_d_worker()),
         asyncio.create_task(_founder_signals_scheduler()),
         asyncio.create_task(_pipeline_window_scheduler()),
+        asyncio.create_task(_legacy_retention_scheduler()),
+        # Venture intelligence worker: a no-op unless INTEL_WORKER_IN_WEB=true.
+        asyncio.create_task(intel_background_loop(automation_enabled)),
     ]
     try:
         yield
@@ -421,6 +452,13 @@ def _is_admin(request: Request) -> bool:
 def _require_admin(request: Request) -> None:
     if not _is_admin(request):
         raise HTTPException(401, "Admin login required")
+
+
+# Venture intelligence API (/api/intel). Registered here, ahead of the SPA
+# catch-all at the bottom of this module. The existing admin session maps to
+# the default workspace's owner; see intel/api.py.
+set_intel_admin_checker(_is_admin)
+app.include_router(intel_router)
 
 
 def _basket_payload(path: Path) -> list[dict]:
@@ -1517,7 +1555,7 @@ def funnel_breakdown(day: str = ""):
 
     return {
         "run_id": run_id,
-        "day": day or datetime.now(timezone.utc).date().isoformat(),
+        "day": day or datetime.now(ZoneInfo("America/New_York")).date().isoformat(),
         "sources": sources,
         # Two chains. `funnel` stays the screening chain so anything still
         # reading that key keeps working; `intake` is the feed chain beside it.
@@ -1728,14 +1766,13 @@ def _execute_queued_claude(target: str, *, override_budget: bool = False) -> boo
         except subprocess.TimeoutExpired as exc:
             finish_claude_review(target, error="Claude review timed out")
             return True
-        attempted = report_path.exists()
         attempt_data = {}
-        if attempted:
+        if report_path.exists():
             try:
                 attempt_data = json.loads(report_path.read_text(encoding="utf-8"))
             except (OSError, ValueError, TypeError):
                 attempt_data = {}
-    if attempted:
+    if target in attempt_data.get("attempted_domains", []):
         pipeline = connect_pipeline_db()
         try:
             pipeline.execute(
@@ -1768,6 +1805,11 @@ def _execute_queued_claude(target: str, *, override_budget: bool = False) -> boo
 async def _claude_queue_worker() -> None:
     recover_claude_review_queue()
     while True:
+        # Everything off means everything: a paused platform spends no Claude
+        # credits. Queued reviews wait and run once automation resumes.
+        if not await asyncio.to_thread(automation_enabled):
+            await asyncio.sleep(30)
+            continue
         queued = await asyncio.to_thread(claim_claude_review)
         if queued:
             completed = await asyncio.to_thread(
@@ -2016,6 +2058,28 @@ def admin_activity(
             if str(row.get("created_at") or "") >= cutoff
         ]
     return {"rows": rows}
+
+
+@app.get("/api/retention")
+def retention_status(request: Request):
+    """What each store keeps and deletes; the screening store's latest daily report."""
+    _require_admin(request)
+    import legacy_retention
+    from intel import db as intel_db
+    from intel import retention as intel_retention
+
+    try:
+        with intel_db.session(read_only=True) as conn:
+            intel = {"enabled": intel_retention.enabled(), "due_now": len(intel_retention.due(conn, limit=5000)),
+                     "unreviewed_days": intel_retention.UNREVIEWED_DAYS,
+                     "disqualified_days": intel_retention.DISQUALIFIED_DAYS}
+    except Exception as exc:
+        intel = {"error": f"{type(exc).__name__}: {exc}"[:200]}
+    return {
+        "legacy": legacy_retention.latest_report(),
+        "legacy_mode": "deleting" if legacy_retention.apply_enabled() else "report_only",
+        "intel": intel,
+    }
 
 
 @app.get("/api/health")
@@ -2624,7 +2688,7 @@ async def import_founder_candidates(file: UploadFile = File(...)):
 def export_founder_candidates():
     rows = list_founder_candidates(limit=10000)["rows"]
     output = io.StringIO()
-    columns = ["full_name", "current_employer", "current_title", "school", "research_laboratory", "geographic_location", "github_username", "talent_score", "founder_transition_score", "glasswing_fit_score", "overall_priority_score", "identity_confidence", "monitoring_status", "analyst_status", "source_url", "updated_at"]
+    columns = ["full_name", "current_employer", "current_title", "school", "research_laboratory", "geographic_location", "github_username", "talent_score", "founder_transition_score", "legacy_thesis_fit_score", "overall_priority_score", "identity_confidence", "monitoring_status", "analyst_status", "source_url", "updated_at"]
     writer = csv.DictWriter(output, fieldnames=columns); writer.writeheader()
     for row in rows: writer.writerow({key: row.get(key, "") for key in columns})
     return StreamingResponse(iter([output.getvalue()]), media_type="text/csv", headers={"Content-Disposition": "attachment; filename=founder-signals.csv"})

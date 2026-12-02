@@ -803,5 +803,5 @@ class MisconfiguredStoreWarningTests(unittest.TestCase):
         self.assertIn('classification_store_warning=""', block)
 
     def test_dashboard_surfaces_the_warning(self):
-        ui = Path("webapp/src/main.jsx").read_text(encoding="utf-8")
+        ui = Path("webapp/src/legacy.jsx").read_text(encoding="utf-8")
         self.assertIn("s.classification_store_warning", ui)

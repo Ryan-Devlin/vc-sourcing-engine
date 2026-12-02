@@ -1015,3 +1015,13 @@ def test_a_bad_token_does_not_pause_everybody(monkeypatch, tmp_path):
     assert result["failed"] == 3
     for who in people:
         assert _monitoring_status(database, who) != "paused"
+
+
+def test_candidates_expose_a_neutral_fit_score_alias():
+    """The UI reads the firm-neutral alias; the stored column keeps its name."""
+    import founder_signals
+
+    row = {"previous_employers_json": "[]", "technical_categories_json": "[]", "research_interests_json": "[]",
+           "identity_confidence": 95, "glasswing_fit_score": 61}
+    value = founder_signals._candidate_dict(row)
+    assert value["legacy_thesis_fit_score"] == 61

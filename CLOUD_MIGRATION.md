@@ -229,7 +229,7 @@ through it.
 
 Separate Railway services from the same repository, all live:
 
-1. `web`: Streamlit dashboard.
+1. `web`: FastAPI + React web app (`web_api.py`).
 2. `pipeline-worker`: certificate/new-domain screening (`continuous_pipeline.py`).
 3. `ai-worker`: `.AI` discovery and crawling (`ai_search.worker`).
 4. `zone-worker`: `.COM`/`.APP` queue crawling (`zone_universe.worker`).

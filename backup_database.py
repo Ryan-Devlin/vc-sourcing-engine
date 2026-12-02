@@ -121,6 +121,46 @@ def _write_backup(target: BackupTarget) -> str:
     return key
 
 
+def intel_tables() -> tuple[str, ...]:
+    """Every table the intel migrations define, so the list cannot drift."""
+    import re
+
+    from intel.schema import MIGRATIONS
+
+    names = {"schema_migrations"}
+    for _version, _name, script in MIGRATIONS:
+        names.update(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", script))
+    return tuple(sorted(names))
+
+
+def _intel_target() -> BackupTarget | None:
+    """The venture-intelligence store, if it is on Postgres *and* in use.
+
+    Its connection variable is resolved dynamically (it may share the
+    classification store's), so it cannot be a static TARGETS entry; and a
+    database where the intel layer was never used has no schema to copy.
+    """
+    try:
+        from intel.db import database_env_var, schema_name
+    except Exception:
+        return None
+    env_var = database_env_var()
+    if not env_var:
+        return None
+    schema = schema_name()
+    conn = connect_postgres(read_only=True, env_var=env_var)
+    try:
+        present = conn.execute(
+            "SELECT count(*) AS n FROM pg_tables WHERE schemaname=? AND tablename='schema_migrations'",
+            (schema,),
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+    if not int(present):
+        return None
+    return BackupTarget(name="intel", env_var=env_var, schema=schema, tables=intel_tables())
+
+
 def create_database_backup() -> dict[str, str]:
     """Back up every subsystem currently on Postgres.
 
@@ -128,6 +168,9 @@ def create_database_backup() -> dict[str, str]:
     cut over -- a subsystem still on local SQLite is skipped, not an error.
     """
     active = [t for t in TARGETS if using_postgres(t.env_var)]
+    intel = _intel_target()
+    if intel is not None:
+        active.append(intel)
     if not active:
         raise RuntimeError(
             "No subsystem is on Postgres right now (checked DATABASE_URL, "

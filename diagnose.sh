@@ -16,8 +16,8 @@ echo ""
 echo "[Python]"
 if [[ -x .venv/bin/python ]]; then
   .venv/bin/python --version
-  .venv/bin/python -m py_compile dashboard.py continuous_pipeline.py filter.py && echo "Core compile: OK"
-  .venv/bin/python -c "import streamlit, pandas, aiohttp, websockets, anthropic, dotenv; print('Core imports: OK')" 2>&1
+  .venv/bin/python -m py_compile web_api.py continuous_pipeline.py filter.py && echo "Core compile: OK"
+  .venv/bin/python -c "import fastapi, uvicorn, pandas, aiohttp, websockets, anthropic, dotenv; print('Core imports: OK')" 2>&1
 else
   echo "Project Python unavailable. Run ./run_dashboard.sh once."
 fi
@@ -29,7 +29,7 @@ docker ps -a --filter name=certstream --format 'CertStream container: {{.Status}
 echo ""
 
 echo "[Processes]"
-pgrep -af "continuous_pipeline.py|streamlit run dashboard.py" 2>/dev/null || echo "No pipeline/dashboard processes found."
+pgrep -af "continuous_pipeline.py|uvicorn web_api" 2>/dev/null || echo "No pipeline/dashboard processes found."
 echo ""
 
 echo "[Live status]"

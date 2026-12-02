@@ -50,7 +50,7 @@ def _page(*, title, description, headings, body) -> ExtractedPage:
     )
 
 
-def _seed(conn, *, domain, title, description, headings, body):
+def _seed(conn, *, domain, title, description, headings, body, legacy_index=True):
     save_success(
         conn,
         CrawlOutcome(
@@ -64,6 +64,11 @@ def _seed(conn, *, domain, title, description, headings, body):
         ),
         retain_raw_html=False,
     )
+    if legacy_index:
+        # Current crawls stopped indexing. The reader still supports existing
+        # vectors, so seed one explicitly when testing legacy search.
+        conn.execute("UPDATE pages SET search_vector=setweight(to_tsvector('english', ?), 'A') || "
+                     "to_tsvector('english', ?) WHERE domain=?", (title, body, domain))
     conn.commit()
 
 
@@ -156,6 +161,15 @@ class TestZoneUniverseSearchPostgres:
 
         assert search_pages("quantum data", tld="com", database="") == []
         assert len(search_pages("quantum data", tld="app", database="")) == 1
+
+    def test_new_crawl_does_not_populate_legacy_search(self):
+        conn = connect("")
+        try:
+            _seed(conn, domain="pg-zone-strong.app", title="Quantum Data Platform",
+                  description="", headings="", body="", legacy_index=False)
+        finally:
+            conn.close()
+        assert search_pages("quantum data", tld="app", database="") == []
 
     def test_compile_query_postgres_matches_compile_query_semantics(self):
         expression, params = compile_query_postgres('"exact phrase" word -bad')

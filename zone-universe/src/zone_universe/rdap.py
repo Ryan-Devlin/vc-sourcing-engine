@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
+from zoneinfo import ZoneInfo
 
 from .config import DATABASE
 from .database import PostgresConnection, connect, utc_now
@@ -366,7 +367,9 @@ def automatic_lookups_today(
     *,
     database: Path | str = DATABASE,
 ) -> int:
-    start = datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00Z")
+    # Midnight America/New_York, as a UTC instant comparable with updated_at.
+    eastern = datetime.now(ZoneInfo("America/New_York")).replace(hour=0, minute=0, second=0, microsecond=0)
+    start = eastern.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
     with connect(database, read_only=True) as conn:
         return int(
             conn.execute(

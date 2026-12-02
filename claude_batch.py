@@ -62,6 +62,11 @@ class BatchState:
     # would have had -- re-deriving it from the corpus next run would let the
     # two tiers store different columns for the same kind of verdict.
     rows: dict[str, dict] = None
+    # Immutable screening/mandate snapshot supplied by the caller. Kept
+    # opaque here so this transport module remains generic; the classifier
+    # validates it before use. Without this, a result submitted under mandate
+    # v1 could arrive after an edit and be mistaken for a v2 decision.
+    screening_context: dict = None
 
     @property
     def in_flight(self) -> bool:
@@ -73,6 +78,7 @@ class BatchState:
             "submitted_at": self.submitted_at,
             "domains": dict(self.domains or {}),
             "rows": dict(self.rows or {}),
+            "screening_context": dict(self.screening_context or {}),
         }
 
 
@@ -86,16 +92,20 @@ def read_state(path: Path = BATCH_STATE) -> BatchState:
     try:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return BatchState(domains={}, rows={})
+        return BatchState(domains={}, rows={}, screening_context={})
     if not isinstance(raw, dict):
-        return BatchState(domains={}, rows={})
+        return BatchState(domains={}, rows={}, screening_context={})
     domains = raw.get("domains")
     rows = raw.get("rows")
+    screening_context = raw.get("screening_context")
     return BatchState(
         batch_id=str(raw.get("batch_id", "") or ""),
         submitted_at=str(raw.get("submitted_at", "") or ""),
         domains=dict(domains) if isinstance(domains, dict) else {},
         rows=dict(rows) if isinstance(rows, dict) else {},
+        screening_context=(
+            dict(screening_context) if isinstance(screening_context, dict) else {}
+        ),
     )
 
 
@@ -104,7 +114,7 @@ def write_state(state: BatchState, path: Path = BATCH_STATE) -> None:
 
 
 def clear_state(path: Path = BATCH_STATE) -> None:
-    write_state(BatchState(domains={}, rows={}), path)
+    write_state(BatchState(domains={}, rows={}, screening_context={}), path)
 
 
 async def submit(
@@ -112,6 +122,7 @@ async def submit(
     entries: list[tuple[str, dict]],
     *,
     rows: dict[str, dict] | None = None,
+    screening_context: dict | None = None,
     path: Path = BATCH_STATE,
     now: str = "",
 ) -> str:
@@ -140,6 +151,7 @@ async def submit(
             submitted_at=now or _utc_now(),
             domains={custom_id: custom_id for custom_id, _ in entries},
             rows=dict(rows or {}),
+            screening_context=dict(screening_context or {}),
         ),
         path,
     )
@@ -150,10 +162,14 @@ async def collect(
     client: Any,
     *,
     path: Path = BATCH_STATE,
-) -> tuple[dict[str, Any], list[tuple[str, str]], str, dict[str, dict]]:
+    include_context: bool = False,
+) -> tuple:
     """Ingest a finished batch.
 
     Returns ``(responses_by_custom_id, failures, status, rows_by_custom_id)``.
+    With ``include_context=True``, the immutable screening context is appended
+    as a fifth item. The opt-in shape keeps older transport callers compatible
+    while mandate-aware callers can verify the policy that submitted the work.
     The rows are the ones stashed at submit time, so the caller can persist a
     batched verdict exactly as it would a synchronous one. ``status`` is one
     of ``"idle"`` (nothing in flight), ``"running"`` (still processing, state
@@ -165,11 +181,13 @@ async def collect(
     """
     state = read_state(path)
     if not state.in_flight:
-        return {}, [], "idle", {}
+        result = ({}, [], "idle", {})
+        return (*result, {}) if include_context else result
 
     batch = await client.messages.batches.retrieve(state.batch_id)
     if str(getattr(batch, "processing_status", "") or "") != "ended":
-        return {}, [], "running", {}
+        result = ({}, [], "running", {})
+        return (*result, dict(state.screening_context or {})) if include_context else result
 
     responses: dict[str, Any] = {}
     failures: list[tuple[str, str]] = []
@@ -191,4 +209,5 @@ async def collect(
             failures.append((custom_id, kind or "unknown"))
 
     clear_state(path)
-    return responses, failures, "ended", dict(state.rows or {})
+    result = (responses, failures, "ended", dict(state.rows or {}))
+    return (*result, dict(state.screening_context or {})) if include_context else result

@@ -776,6 +776,10 @@ async def run() -> None:
 
         client = AsyncAnthropic()
         sem = asyncio.Semaphore(options.workers)
+        pending_domains = {
+            stable_domain(row.get("domain", ""))
+            for row in (claude_batch.read_state().rows or {}).values()
+        }
 
         # A batch submitted by an earlier run is already paid for. Ingest it
         # before spending anything new, so its verdicts land even on a run
@@ -790,7 +794,7 @@ async def run() -> None:
         # Split today's candidates: the highest-conviction few answered now at
         # full price, the rest batched at half. See claude_budget.
         plan = plan_calls(
-            rows,
+            [row for row in rows if options.reclassify or stable_domain(row.get("domain", "")) not in pending_domains],
             calls_used_today=0,
             exceptional_score=float(options.exceptional_score),
         )
@@ -801,6 +805,16 @@ async def run() -> None:
         attempted_domains = [
             stable_domain(row.get("domain", "")) for row in plan.sync
         ]
+
+        def record_attempts() -> None:
+            # Written before each paid step as well as at the end, so a run
+            # that dies part-way still tells the pipeline what it paid for.
+            if options.attempt_report:
+                atomic_write_json(Path(options.attempt_report), {
+                    "attempted_domains": [d for d in attempted_domains if d],
+                })
+
+        record_attempts()
         raw_results = await asyncio.gather(*[
             classify(client, sem, row, options.model)
             for row in plan.sync
@@ -828,7 +842,6 @@ async def run() -> None:
                     (custom_id, RuntimeError("batch row missing from state"))
                 )
                 continue
-            attempted_domains.append(stable_domain(row.get("domain", "")))
             try:
                 assessment = assessment_from_response(message)
             except Exception as exc:
@@ -859,6 +872,8 @@ async def run() -> None:
                 },
             )
             if submitted:
+                attempted_domains.extend(stable_domain(row.get("domain", "")) for row in plan.batched)
+                record_attempts()
                 print(
                     f"Batch submitted | id={submitted} | "
                     f"candidates={len(entries)} | half-price tier"
