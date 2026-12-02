@@ -271,6 +271,23 @@ def test_crawl_stops_at_robots_denied_homepage(intel_conn):
     assert intel_conn.execute("SELECT COUNT(*) FROM website_snapshots").fetchone()[0] == 0
 
 
+def test_crawl_follows_nested_team_links_and_reads_named_linkedin_anchors_within_budget(intel_conn):
+    cid = _company(intel_conn, "vexlor.ai")
+    fetcher = FakeFetcher({
+        "https://vexlor.ai/": '<a href="/about">About</a><a href="/careers">Careers</a>',
+        "https://vexlor.ai/about": '<a href="/about/people/team">Our team</a>',
+        "https://vexlor.ai/about/people/team": (
+            '<p><a href="https://www.linkedin.com/in/aria-synthetic">Aria Synthetic</a>, Co-founder</p>'
+        ),
+        "https://vexlor.ai/careers": "<p>Careers</p>",
+    })
+    result = website.deep_crawl_company(intel_conn, cid, fetcher=fetcher, reason="manual", max_pages=3)
+    assert result["pages_fetched"] == 3 and result["linkedin_found"] == 1
+    [founder] = entities.team_for_company(intel_conn, cid)
+    assert founder["relationship_type"] == "co_founder"
+    assert "https://vexlor.ai/careers" not in fetcher.requested
+
+
 def test_changing_pages_keep_only_two_snapshots(intel_conn):
     cid = _company(intel_conn, "vexlor.ai")
     for i in range(5):

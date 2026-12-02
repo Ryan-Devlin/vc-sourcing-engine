@@ -45,7 +45,8 @@ def handle_deep_crawl(conn, payload: dict, job: dict) -> dict:
     roles = set(config["auto_enqueue_roles"])
     provider = enrichment.active_provider()
     auto_enrich = config["auto_enqueue_founders"] and (
-        provider.name != "apify" or as_bool(os.getenv("APIFY_AUTO_ENRICH_FOUNDERS", "false"))
+        not isinstance(provider, enrichment.ApifyLinkedInProvider)
+        or (provider.validated and as_bool(os.getenv("APIFY_AUTO_ENRICH_FOUNDERS", "true")))
     )
     queued = 0
     for person_id in result.get("person_ids", []):
@@ -144,12 +145,15 @@ def handle_refresh_enrichment(conn, payload: dict, job: dict) -> dict:
     ok, reason = enrichment.budget_check(conn, provider, 1, include_concurrency=False)
     if not ok:
         return {"stale_marked": stale, "refresh_requested": 0, "reason": reason}
-    due = enrichment.due_for_refresh(conn, provider=provider.name, limit=limit)
+    baselines = []
+    if isinstance(provider, enrichment.ApifyLinkedInProvider) and provider.validated:
+        baselines = enrichment.watched_research_baselines(conn, provider=provider.name, limit=min(2, limit))
+    due = enrichment.due_for_refresh(conn, provider=provider.name, limit=limit - len(baselines))
     requested = 0
-    for person_id in due:
+    for person_id in [*baselines, *due]:
         result = enrichment.request_enrichment(conn, person_id, reason="scheduled_refresh", force=True, provider=provider)
         requested += int(bool(result.get("job_id")))
-    return {"stale_marked": stale, "refresh_requested": requested}
+    return {"stale_marked": stale, "refresh_requested": requested, "watch_baselines": len(baselines)}
 
 
 @jobs.register("sweep_dirty")

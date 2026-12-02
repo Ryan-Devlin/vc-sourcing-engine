@@ -109,14 +109,18 @@ def normalize_profile(profile: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(item, dict) or not str(item.get("organization") or "").strip():
             continue
         end = str(item.get("end_date") or "")
-        base["positions"].append({
+        position = {
             "organization": " ".join(str(item["organization"]).split())[:200],
             "title": " ".join(str(item.get("title") or "").split())[:200],
             "start_date": str(item.get("start_date") or "")[:10],
             "end_date": end[:10],
             "is_current": bool(item.get("is_current", not end)),
             "description": str(item.get("description") or "")[:1000],
-        })
+        }
+        company = classify_linkedin(item.get("organization_linkedin_url") or "")
+        if company.kind == "company":
+            position["organization_linkedin_url"] = company.canonical_url
+        base["positions"].append(position)
     for item in profile.get("education") or []:
         if not isinstance(item, dict) or not str(item.get("institution") or "").strip():
             continue
@@ -268,6 +272,7 @@ def _harvest_profile(item: dict[str, Any]) -> dict[str, Any]:
                 continue
             positions[(*key, start)] = {
                 "organization": role["companyName"], "title": role.get("position"),
+                "organization_linkedin_url": role.get("companyLinkedinUrl"),
                 "start_date": start, "end_date": end,
                 "is_current": field_name == "currentPosition" or not end,
                 "description": role.get("description"),
@@ -826,6 +831,7 @@ def apply_profile(conn, person_id: str, provider_name: str, profile: dict[str, A
     _apply_identifiers(conn, person_id, identifiers, provenance)
     _apply_fields(conn, person_id, fields)
     for position in profile["positions"]:
+        _link_profile_founder(conn, person_id, profile["linkedin_url"], position, snapshot_id)
         entities.add_employment(conn, person_id, organization=position["organization"], title=position["title"],
                                 start_date=position["start_date"], end_date=position["end_date"],
                                 is_current=position["is_current"], description=position["description"],
@@ -865,6 +871,25 @@ def apply_profile(conn, person_id: str, provider_name: str, profile: dict[str, A
     return {"state": state, "snapshot_id": snapshot_id, "events": events}
 
 
+def _link_profile_founder(conn, person_id, profile_url, position, snapshot_id):
+    company_url = position.get("organization_linkedin_url")
+    title = position["title"]
+    if not (profile_url and company_url and position["is_current"] and _is_founder_title(title)):
+        return
+    company = conn.execute(
+        "SELECT c.company_id FROM company_identifiers i JOIN companies c ON c.company_id=i.company_id "
+        "WHERE i.scheme='linkedin_company' AND i.value=? AND c.status='active'",
+        (company_url,),
+    ).fetchone()
+    if company:
+        role = "co_founder" if re.search(r"\bco[\s-]?founder\b", title, re.I) else "founder"
+        entities.link_person_company(
+            conn, company_id=company["company_id"], person_id=person_id, relationship_type=role, title=title,
+            source_url=profile_url, start_date=position["start_date"], confidence=0.75, verification="self_reported",
+            evidence=[{"snapshot_id": snapshot_id, "source_url": profile_url, "company_profile": company_url}],
+        )
+
+
 def _apply_identifiers(conn, person_id: str, identifiers: dict[str, str], source: str) -> None:
     for scheme, value in identifiers.items():
         canonical = entities.canonical_identifier(scheme, value)
@@ -896,10 +921,15 @@ def _apply_fields(conn, person_id: str, fields: dict[str, Any]) -> None:
 # ----------------------------------------------------------- career events
 
 FOUNDER_TITLE = re.compile(r"\bco[\s\-]?founder\b|\bfounder\b|\bfounding (?:partner|member)\b", re.I)
-STEALTH = re.compile(r"\bstealth\b", re.I)
+NON_FOUNDER_TITLE = re.compile(r"\b(?:former|aspiring|ex)[\s-]+(?:co[\s-]?)?founder\b|\bfounder[- ]in[- ]residence\b", re.I)
+STEALTH = re.compile(r"^\s*stealth\s*$|\b(?:stealth (?:startup|company|venture|mode)|building in stealth)\b", re.I)
 CEO_CTO = re.compile(r"\bceo\b|\bcto\b|\bchief (?:executive|technology) officer\b", re.I)
 RESEARCH = re.compile(r"\bresearch(?:er)?\b|\bscientist\b|\bphd\b|\bpostdoc\b|\blab\b|\bprofessor\b", re.I)
 RECENT_LOOKBACK_DAYS = 730
+
+
+def _is_founder_title(title: str) -> bool:
+    return bool(FOUNDER_TITLE.search(title)) and not NON_FOUNDER_TITLE.search(title)
 
 
 def _position_key(position: dict[str, Any]) -> str:
@@ -957,8 +987,8 @@ def detect_career_events(conn, person_id: str, previous: dict[str, Any] | None, 
         emit("left_employer", ended, {"organization": position["organization"], "title": position["title"],
                                       "end_date_known": bool(ended)}, f"{position['organization'].lower()}|{ended or to_snapshot}")
     if (previous.get("headline") or "") != (current.get("headline") or "") and current.get("headline"):
-        was_founder = bool(FOUNDER_TITLE.search(previous.get("headline") or ""))
-        is_founder = bool(FOUNDER_TITLE.search(current["headline"]))
+        was_founder = _is_founder_title(previous.get("headline") or "")
+        is_founder = _is_founder_title(current["headline"])
         emit("headline_changed", "", {"from": previous.get("headline", ""), "to": current["headline"]},
              content_hash(current["headline"])[:12])
         if is_founder and not was_founder:
@@ -980,7 +1010,7 @@ def detect_career_events(conn, person_id: str, previous: dict[str, Any] | None, 
 def _classify_new_position(emit, position: dict[str, Any], started: str) -> None:
     detail = {"organization": position["organization"], "title": position["title"], "start_date": started}
     suffix = f"{position['organization'].lower()}|{started}"
-    if FOUNDER_TITLE.search(position.get("title", "")):
+    if _is_founder_title(position.get("title", "")):
         emit("founded_company", started, detail, suffix)
         emit("became_founder", started, detail, suffix)
     if STEALTH.search(position.get("organization", "")) or STEALTH.search(position.get("title", "")):
@@ -1007,6 +1037,22 @@ def scheduled_refresh_limit(provider: PersonEnrichmentProvider, limit: int) -> i
         ceiling = int(os.getenv("APIFY_SCHEDULED_REFRESH_LIMIT", "10"))
         return max(0, min(ceiling, provider.daily_limit, limit))
     return max(0, limit)
+
+
+def watched_research_baselines(conn, *, provider: str, limit: int) -> list[str]:
+    """Watch collection members with an explicit research source and no paid attempt yet."""
+    rows = conn.execute(
+        "SELECT p.person_id, MAX(ci.added_at) AS watched_at FROM collection_items ci "
+        "JOIN people p ON ci.entity_type='person' AND ci.entity_id=p.person_id "
+        "WHERE p.status='active' AND p.linkedin_url<>'' "
+        "AND EXISTS (SELECT 1 FROM discovery_observations o WHERE o.entity_type='person' AND o.entity_id=p.person_id "
+        "AND o.status='processed' AND o.event_type IN ('academic_lab_member','research_publication')) "
+        "AND NOT EXISTS (SELECT 1 FROM person_enrichment pe WHERE pe.person_id=p.person_id AND pe.provider=? "
+        "AND pe.state NOT IN ('not_requested','provider_disabled')) "
+        "GROUP BY p.person_id ORDER BY watched_at DESC, p.person_id LIMIT ?",
+        (provider, int(limit)),
+    ).fetchall()
+    return [row["person_id"] for row in rows]
 
 
 def due_for_refresh(conn, *, provider: str, limit: int = 100) -> list[str]:

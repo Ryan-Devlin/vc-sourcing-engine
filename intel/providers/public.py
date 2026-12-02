@@ -306,6 +306,10 @@ class UniversityPageProvider(ApprovedRosterProvider):
     required_env = ()
     interval_hours = 168
     batch_limit = 32
+    enabled_env = "INTEL_UNIVERSITY_PAGES_ENABLED"
+    required_selectors = ("card", "name", "website")
+    optional_selectors = ("description", "founder")
+    empty_error = "University page yielded no venture cards with explicit company websites"
 
     def __init__(self, fetcher=None):
         self.fetcher = fetcher or SafeFetcher(timeout=10, max_bytes=600_000, https_only=True)
@@ -327,17 +331,17 @@ class UniversityPageProvider(ApprovedRosterProvider):
         return ""
 
     def available(self):
-        if not as_bool(os.getenv("INTEL_UNIVERSITY_PAGES_ENABLED", "true")):
-            return False, "INTEL_UNIVERSITY_PAGES_ENABLED is false"
+        if not as_bool(os.getenv(self.enabled_env, "true")):
+            return False, f"{self.enabled_env} is false"
         configs = self._configs()
         valid = bool(configs) and all(
             isinstance(cfg, dict) and isinstance(cfg.get("url"), str) and self._university_host(cfg["url"])
-            and all(isinstance(cfg.get(key), str) and 0 < len(cfg[key]) <= 160 for key in ("card", "name", "website"))
+            and all(isinstance(cfg.get(key), str) and 0 < len(cfg[key]) <= 160 for key in self.required_selectors)
             and all(isinstance(cfg.get(key, ""), str) and len(cfg.get(key, "")) <= 160
-                    for key in ("description", "founder"))
+                    for key in self.optional_selectors)
             for cfg in configs
         )
-        return bool(valid), "" if valid else "Use official HTTPS .edu pages and explicit venture card selectors"
+        return bool(valid), "" if valid else "Use official HTTPS .edu pages and explicit card selectors"
 
     def fetch(self, watermark, limit):
         configs = self._configs()
@@ -360,9 +364,18 @@ class UniversityPageProvider(ApprovedRosterProvider):
         if previous.get("hash") == fingerprint and previous.get("finished"):
             return [], watermark
         cap = max(1, min(limit, self.batch_limit))
+        items = self._card_observations(cfg, cards[offset:offset + cap], page_url)
+        next_offset = offset + cap
+        if not items and not offset and next_offset >= len(cards):
+            raise ValueError(self.empty_error)
+        pages = {src["url"]: pages[src["url"]] for src in configs if src["url"] in pages}
+        pages[url] = {"hash": fingerprint, "offset": next_offset, "finished": next_offset >= len(cards)}
+        return items, dumps({"pages": pages})
+
+    def _card_observations(self, cfg, cards, page_url):
         seen = set()
         items = []
-        for card in cards[offset:offset + cap]:
+        for card in cards:
             heading = card.select_one(cfg["name"])
             heading_text = heading.get_text(" ", strip=True) if heading else ""
             name = _text(heading_text, 160).rstrip(":").rstrip()
@@ -390,7 +403,7 @@ class UniversityPageProvider(ApprovedRosterProvider):
                 description = card.select_one(description_selector)
                 if description:
                     summary = description.get_text(" ", strip=True)
-            row = {"startup_id": content_hash([url, domain])[:24], "source_url": page_url,
+            row = {"startup_id": content_hash([cfg["url"], domain])[:24], "source_url": page_url,
                    "company_url": website_url, "company_name": name, "description": summary}
             items.extend(self._observations(row))
             if cfg.get("founder"):
@@ -401,13 +414,52 @@ class UniversityPageProvider(ApprovedRosterProvider):
                         "founder_linkedin": link.get("href", "") if link else "",
                     })
                     items.extend(obs for obs in founder_items if obs.subject_type == "person")
-        next_offset = offset + cap
-        if not items and not offset and next_offset >= len(cards):
-            raise ValueError("University page yielded no venture cards with explicit company websites")
-        pages = {src["url"]: pages[src["url"]] for src in configs if src["url"] in pages}
-        pages[url] = {"hash": fingerprint, "offset": next_offset, "finished": next_offset >= len(cards)}
-        return items, dumps({"pages": pages})
+        return items
 
 
-for _provider in (ShowHNProvider, CrossrefProvider, AcceleratorRosterProvider, UniversityRosterProvider, UniversityPageProvider):
+class AcademicLabProvider(UniversityPageProvider):
+    """Discover researchers from official lab rosters that publish profile links."""
+
+    name = "academic_lab_people"
+    description = "Researchers with personal LinkedIn links explicitly listed in official university lab rosters."
+    enabled_env = "INTEL_ACADEMIC_LABS_ENABLED"
+    required_selectors = ("card", "name", "linkedin")
+    optional_selectors = ("title",)
+    empty_error = "Academic lab page yielded no named people with explicit LinkedIn links"
+
+    @staticmethod
+    def _configs():
+        default = [{
+            "url": "https://www.prg.cs.umd.edu/",
+            "card": ".col-md-2:has(.team-member)", "name": "h5", "linkedin": ".desk a[href]",
+        }]
+        selected = loads(os.getenv("INTEL_ACADEMIC_LAB_PAGES"), default)
+        return selected[:4] if isinstance(selected, list) else []
+
+    def _card_observations(self, cfg, cards, page_url):
+        items = {}
+        for card in cards:
+            heading = card.select_one(cfg["name"])
+            name = _text(heading.get_text(" ", strip=True), 160) if heading else ""
+            if not name:
+                continue
+            links = {link.canonical_url for anchor in card.select(cfg["linkedin"], limit=12)
+                     if (link := classify_linkedin(anchor.get("href", ""))).is_person}
+            if len(links) != 1:
+                continue
+            linkedin = links.pop()
+            label = card.select_one(cfg["title"]) if cfg.get("title") else None
+            role = _text(label.get_text(" ", strip=True), 120) if label and not label.select_one("a") else ""
+            key = content_hash([cfg["url"], linkedin, name, role])[:32]
+            items[key] = Observation(
+                provider=self.name, external_id=key, original_url=page_url, create_company=False,
+                subject_type="person", event_type="academic_lab_member", confidence=0.8,
+                people=[PersonRef(full_name=name, identifiers={"linkedin": linkedin}, fields={"headline": role})],
+                payload={"lab_role": role},
+            )
+        return list(items.values())
+
+
+for _provider in (ShowHNProvider, CrossrefProvider, AcceleratorRosterProvider, UniversityRosterProvider,
+                  UniversityPageProvider, AcademicLabProvider):
     register_provider(_provider.name, _provider)

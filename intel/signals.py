@@ -291,6 +291,16 @@ def detect_person_signals(conn, person_id: str) -> dict[str, Any]:
                                            "doctorates": [d["institution"] for d in doctorate],
                                            "publications": len(publications)},
              strength=max(0.3, strength), confidence=0.75, explanation="Research roles, doctorate or publications")
+    else:
+        lab = conn.execute(
+            "SELECT observation_id, provider, original_url FROM discovery_observations "
+            "WHERE entity_type='person' AND entity_id=? AND event_type='academic_lab_member' AND status='processed' "
+            "ORDER BY created_at DESC LIMIT 1", (person_id,),
+        ).fetchone()
+        if lab:
+            emit("research_experience", value={"lab_roster": True}, strength=0.3, confidence=0.8,
+                 source=lab["provider"], verification="extracted", explanation="Named on a university research lab roster",
+                 evidence=[{"observation_id": lab["observation_id"], "source_url": lab["original_url"]}])
     for job in employment:
         if FOUNDER_TITLE.search(job["title"]) and not job["is_current"] and job["end_date"]:
             emit("prior_founding_experience", _org_key(job["organization"]),

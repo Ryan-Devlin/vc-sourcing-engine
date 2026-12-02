@@ -163,6 +163,33 @@ def test_default_university_sources_rotate_after_failure_and_scope_nyu_company_l
     assert provider.fetch(watermark, 32) == ([], watermark)
 
 
+def test_academic_lab_roster_ingests_people_with_explicit_links_without_creating_companies(intel_conn, monkeypatch):
+    url = "https://robotics.synthetic.edu/lab"
+    monkeypatch.setenv("INTEL_ACADEMIC_LAB_PAGES", json.dumps([{
+        "url": url, "card": "article", "name": "h2", "linkedin": "a[href]", "title": "p",
+    }]))
+    provider = public.AcademicLabProvider(_Fetcher({url: """
+      <a href="https://linkedin.com/in/outside-synthetic">Unrelated Synthetic</a>
+      <article><h2>Aria Synthetic</h2><p>Doctoral researcher</p>
+        <a href="https://www.linkedin.com/in/aria-synthetic">LinkedIn</a>
+      </article>
+      <article><h2>Group Synthetic</h2>
+        <a href="https://linkedin.com/in/shared-one-synthetic">One</a>
+        <a href="https://linkedin.com/in/shared-two-synthetic">Two</a>
+      </article>
+    """}))
+    [observation], checkpoint = provider.fetch("", 32)
+    assert observation.people[0].identifiers == {"linkedin": "https://www.linkedin.com/in/aria-synthetic"}
+    discovery.ingest_observations(intel_conn, [observation])
+    pipeline.sweep_dirty(intel_conn)
+    [person] = queries.rank_people(intel_conn, workspace_id="test",
+                                  filters={"field": "discovery_source", "value": provider.name})["rows"]
+    assert person["company"] is None and person["headline"] == "Doctoral researcher"
+    assert any(s["signal_type"] == "research_experience" for s in signals.list_signals(intel_conn, "person", person["person_id"]))
+    assert intel_conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+    assert provider.fetch(checkpoint, 32) == ([], checkpoint)
+
+
 def test_rankings_switch_versions_and_backfill_in_bounded_jobs(intel_conn):
     ws = workspaces.create_workspace(intel_conn, slug="synthetic", name="Synthetic")["workspace_id"]
     targets = {}

@@ -522,6 +522,7 @@ const DISCOVERY_VIEWS = {
   person: [
     ["stealth", "Stealth signals", { field: "signal", value: "entered_stealth" }],
     ["research", "Research leads", { field: "discovery_source", value: "crossref_research" }],
+    ["labs", "University lab researchers", { field: "discovery_source", value: "academic_lab_people" }],
     ["university", "University venture founders", { field: "discovery_source", value: "university_venture_pages" }],
     ["independent", "No company linked", { field: "has_company", value: false }],
   ],
@@ -2095,12 +2096,34 @@ export function SignalsFeed() {
   const [entityType, setEntityType] = useState("all");
   const [category, setCategory] = useState("");
   const s = useIntel(`/api/intel/signals?entity_type=${entityType === "all" ? "" : entityType}&category=${category}&limit=200`);
+  const alerts = useIntel("/api/intel/founder-alerts");
   const label = useSignalLabels();
   const rows = s.data?.rows || [];
   return (
     <>
       <PageHead eyebrow="Monitor" title="Signals"
         description="Evidence of founder quality, momentum and company activity as it is detected. Each signal links to the profile it belongs to." />
+      <Panel title="Watched founder alerts" subtitle="Founding and stealth evidence detected in the last 90 days for people in your workspace’s collections.">
+        <Loaded state={alerts}>
+          {(data) => <SimpleTable head={["Person", "Evidence", "Detected"]} empty="Add a researcher or founder to a collection to watch for new activity."
+            rows={(data.rows || []).map((a) => (
+              <tr key={a.alert_id}>
+                <td><a className="primary-text" href={`#founders/${a.person_id}`}>{a.full_name}</a></td>
+                <td>
+                  {a.event_type === "company_founder_link" ? (
+                    <>Founder linked to <a href={`#companies/${a.company_id}`}>{a.company_name || a.company_domain}</a></>
+                  ) : (
+                    <>{a.event_type === "declared_stealth" ? "Reported in stealth by a public roster" :
+                      a.event_type === "entered_stealth" ? "Newly reported stealth activity" : "Newly reported founder role"}
+                    {(a.detail.organization || a.detail.evidence) &&
+                      <div className="secondary-text">{a.detail.organization || a.detail.evidence}</div>}</>
+                  )}
+                </td>
+                <td>{fmtDate(a.detected_at)}</td>
+              </tr>
+            ))} />}
+        </Loaded>
+      </Panel>
       <div className="card-toolbar">
         <div className="group">
           <Segmented options={[["all", "All"], ["company", "Companies", Building2], ["person", "Founders", UserRound]]} value={entityType} onChange={setEntityType} />

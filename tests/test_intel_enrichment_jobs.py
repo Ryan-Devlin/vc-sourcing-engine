@@ -7,9 +7,9 @@ import json
 
 import pytest
 
-from intel import curation, enrichment, entities, jobs, pipeline, signals, workspaces
+from intel import curation, discovery, enrichment, entities, jobs, pipeline, queries, signals, website, workspaces
 from intel.enrichment import ApifyLinkedInProvider, EnrichmentRequest, MockEnrichmentProvider
-from intel_synthetic import MARA_URL, TOBIAS_URL, days_ago, profiles
+from intel_synthetic import FakeFetcher, MARA_URL, TOBIAS_URL, days_ago, profiles
 
 
 def _person(conn, url=TOBIAS_URL, name="Tobias Wrenfield"):
@@ -59,6 +59,80 @@ def test_queued_enrichment_does_not_switch_providers_when_configuration_changes(
     assert result["status"] == "deferred"
     assert result["reason"] == "Requested enrichment provider is inactive"
     assert [row["provider"] for row in enrichment.enrichment_state(intel_conn, pid)] == ["mock"]
+
+
+def test_watched_researcher_gets_one_baseline_and_later_stealth_alert(intel_conn, monkeypatch):
+    monkeypatch.setenv("APIFY_API_TOKEN", "synthetic")
+    monkeypatch.setenv("APIFY_LINKEDIN_ACTOR_ID", enrichment.HARVEST_PROFILE_ACTOR)
+    monkeypatch.setenv("APIFY_ENRICHMENT_ENABLED", "true")
+    monkeypatch.setenv("APIFY_MAPPING_VALIDATED", "true")
+    monkeypatch.setenv("APIFY_SCHEDULED_REFRESH_LIMIT", "2")
+    monkeypatch.setenv("APIFY_MONTHLY_BUDGET_USD", "50")
+    pid = _person(intel_conn)
+    discovery.ingest_observations(intel_conn, [
+        discovery.Observation(provider="academic_lab_people", external_id="test-profile",
+                              original_url="https://robotics.synthetic.edu/lab", create_company=False,
+                              event_type="academic_lab_member", subject_type="person",
+                              people=[discovery.PersonRef(full_name="Tobias Wrenfield",
+                                                         identifiers={"linkedin": TOBIAS_URL})]),
+    ])
+    assert pipeline.handle_refresh_enrichment(intel_conn, {}, {})["watch_baselines"] == 0
+    ws = workspaces.create_workspace(intel_conn, slug="lab", name="Lab")["workspace_id"]
+    other_ws = workspaces.create_workspace(intel_conn, slug="other", name="Other")["workspace_id"]
+    for label in ("Research", "Prospects"):
+        collection = curation.create_collection(intel_conn, ws, name=label, actor="test")
+        curation.add_item(intel_conn, ws, collection["collection_id"], entity_type="person", entity_id=pid, actor="test")
+    assert pipeline.handle_refresh_enrichment(intel_conn, {}, {})["watch_baselines"] == 1
+    assert pipeline.handle_refresh_enrichment(intel_conn, {}, {})["watch_baselines"] == 0
+    assert len(jobs.list_jobs(intel_conn, queue="founder_enrichment")) == 1
+    company_url = "https://www.linkedin.com/company/synthetic-startup"
+    company = entities.upsert_company(intel_conn, domain="stealth-startup-synthetic.ai",
+                                      identifiers={"linkedin_company": company_url})[0]
+    first = {"linkedin_url": TOBIAS_URL, "headline": "Researcher",
+             "education": [{"institution": "Synthetic University", "degree": "PhD"}],
+             "positions": [{"organization": "Synthetic Robotics Lab", "title": "Researcher", "is_current": True}]}
+    enrichment.apply_profile(intel_conn, pid, "apify", first, validated=True)
+    assert queries.watched_founder_alerts(intel_conn, ws, since=days_ago(90)) == []
+    no_founder = {**first, "headline": "Founder in Residence", "positions": [
+        {"organization": "Synthetic Ventures", "title": "Founder in Residence", "is_current": True},
+    ]}
+    enrichment.apply_profile(intel_conn, pid, "apify", no_founder, validated=True)
+    assert queries.watched_founder_alerts(intel_conn, ws, since=days_ago(90)) == []
+    changed = enrichment._harvest_profile({
+        "linkedinUrl": TOBIAS_URL, "headline": "Building in stealth",
+        "experience": [{"companyName": "Stealth Startup", "companyLinkedinUrl": company_url,
+                        "position": "Co-founder", "endDate": {"text": "Present"}}],
+    })
+    enrichment.apply_profile(intel_conn, pid, "apify", changed, validated=True)
+    pipeline.detect_and_score(intel_conn, "person", pid)
+    enrichment.apply_profile(intel_conn, pid, "apify", changed, validated=True)
+    [alert] = queries.watched_founder_alerts(intel_conn, ws, since=days_ago(90))
+    assert alert["event_type"] == "entered_stealth" and alert["person_id"] == pid
+    assert queries.watched_founder_alerts(intel_conn, other_ws, since=days_ago(90)) == []
+    [linked] = entities.team_for_company(intel_conn, company)
+    assert linked["person_id"] == pid and linked["relationship_type"] == "co_founder"
+    assert queries.person_detail(intel_conn, pid)["education"][0]["institution"] == "Synthetic University"
+    assert intel_conn.execute("SELECT COUNT(*) FROM companies").fetchone()[0] == 1
+
+
+def test_domain_crawl_queues_only_credible_builder_profiles_when_apify_is_validated(intel_conn, monkeypatch):
+    monkeypatch.setenv("APIFY_API_TOKEN", "synthetic")
+    monkeypatch.setenv("APIFY_LINKEDIN_ACTOR_ID", enrichment.HARVEST_PROFILE_ACTOR)
+    monkeypatch.setenv("APIFY_ENRICHMENT_ENABLED", "true")
+    monkeypatch.delenv("APIFY_AUTO_ENRICH_FOUNDERS", raising=False)
+    company_id, _ = entities.upsert_company(intel_conn, domain="vexlor.ai")
+    website.set_fetcher_override(FakeFetcher())
+    jobs.enqueue(intel_conn, "deep_crawl", "deep_crawl", {"company_id": company_id, "reason": "manual"})
+    [result] = jobs.run_pending(intel_conn, queues=["deep_crawl"], max_jobs=1)
+    assert result["result"]["enrichment_queued"] == 0
+    monkeypatch.setenv("APIFY_MAPPING_VALIDATED", "true")
+    jobs.enqueue(intel_conn, "deep_crawl", "deep_crawl", {"company_id": company_id, "reason": "manual"})
+    [result] = jobs.run_pending(intel_conn, queues=["deep_crawl"], max_jobs=1)
+    assert result["result"]["enrichment_queued"] == 2
+    requests = jobs.list_jobs(intel_conn, queue="founder_enrichment")
+    assert {entities.get_person(intel_conn, j["payload"]["person_id"])["linkedin_url"] for j in requests} == {
+        MARA_URL, TOBIAS_URL,
+    }
 
 
 def test_disabled_provider_is_default_and_app_works_without_credentials(intel_conn):

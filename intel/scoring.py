@@ -418,7 +418,8 @@ def build_context(conn, entity_type: str, entity_id: str, *, score_kind: str) ->
         context["availability"] = {
             "education": bool(education) or enriched,
             "employment": bool(employment) or enriched,
-            "research": enriched or bool(education) or bool(employment) or int(research_ids) > 0,
+            "research": (enriched or bool(education) or bool(employment) or int(research_ids) > 0
+                         or any(s["signal_type"] == "research_experience" for s in signals)),
             "achievements": int(achievements) > 0,
             "location": bool(person and person["location"]),
             "career": enriched or bool(employment),

@@ -24,6 +24,7 @@ import io
 import os
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
@@ -519,6 +520,13 @@ def split_person(person_id: str, body: SplitRequest, member: dict = Depends(can(
 
 
 # --------------------------------------------------------------- signals
+
+@router.get("/founder-alerts")
+def founder_alerts(limit: int = Query(50, ge=1, le=200), member: dict = Depends(can("view"))):
+    since = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat().replace("+00:00", "Z")
+    return _with_conn(lambda c: {"rows": queries.watched_founder_alerts(c, member["workspace_id"], since=since, limit=limit)},
+                      read_only=True)
+
 
 @router.get("/signals")
 def recent_signals(entity_type: str = "", signal_type: str = "", category: str = "", limit: int = Query(100, le=500),

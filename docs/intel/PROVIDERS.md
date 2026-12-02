@@ -75,6 +75,20 @@ Disable the provider with
 and `founder` selectors are optional. Use `:scope` for a description that
 shares the card's text with a leading venture name. Use official HTTPS .edu pages.
 
+### University lab researchers
+
+The public lab adapter starts with the University of Maryland's Perception
+and Robotics Group roster. It checks one official page per week and saves
+named people whose card publishes a unique personal LinkedIn URL. People
+enter the Founders browser as researchers and can gain research evidence
+before they have a company or a paid profile snapshot.
+
+Use `INTEL_ACADEMIC_LABS_ENABLED=false` to disable the adapter. Set
+`INTEL_ACADEMIC_LAB_PAGES` to override the default with up to four approved
+HTTPS .edu rosters. Each entry specifies `url`, `card`, `name` and
+`linkedin`. The `title` selector is optional. This provider makes no paid
+calls and uses profile links published in the roster.
+
 ### Startup Form D
 
 The startup bridge screens for recent incorporation and offering evidence.
@@ -213,7 +227,7 @@ APIFY_API_TOKEN=…                      # sent as a Bearer header, never in URL
 APIFY_LINKEDIN_ACTOR_ID=harvestapi/linkedin-profile-scraper
 APIFY_PROFILE_BATCH_SIZE=10
 APIFY_MAX_CONCURRENT_RUNS=1
-APIFY_AUTO_ENRICH_FOUNDERS=false
+APIFY_AUTO_ENRICH_FOUNDERS=true
 APIFY_DAILY_PROFILE_LIMIT=100
 APIFY_SCHEDULED_REFRESH_LIMIT=10
 APIFY_MONTHLY_BUDGET_USD=50
@@ -239,9 +253,25 @@ enrichment shares the existing daily and monthly provider caps.
 Start with **Enrich profile** on a few approved founders with known URLs.
 With `APIFY_MAPPING_VALIDATED=false` the worker saves normalized snapshots in
 `manual_review_required`. Once you validate the output, set the flag to
-`true` and request enrichment again to populate the profile page. Set
-`APIFY_AUTO_ENRICH_FOUNDERS=true` to enqueue new founders automatically from
-deep crawls.
+`true` and request enrichment again to populate the profile page.
+`APIFY_AUTO_ENRICH_FOUNDERS` defaults to true once Apify is enabled and
+validated. Set it to false to pause enrichment from deep crawls.
+
+Automatic website enrichment requires a validated mapping. The crawl
+checks every fetched page for personal LinkedIn links and prioritizes
+team and about pages, including one level of nested team links, within the
+existing page budget. Automatic enrichment applies to the configured
+founder and executive roles with a named profile link. A validated
+LinkedIn snapshot can link a current founder to an existing company when
+the experience lists the exact company LinkedIn page already on record.
+
+Add a researcher to a collection to watch for new activity. With validated
+Apify enabled, the scheduler can use up to two slots in the existing daily
+refresh allowance to establish a baseline for watched researchers with
+known LinkedIn URLs. Subsequent snapshots follow the normal refresh rules.
+Signals includes an in-app feed of new founder links and observed founding
+or stealth disclosures from the last 90 days. Initial profile history is
+eligible for scoring and is excluded from transition alerts.
 
 ### Add an enrichment provider
 

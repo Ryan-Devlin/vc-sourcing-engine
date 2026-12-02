@@ -485,10 +485,11 @@ def _nearest_heading(node) -> str:
 def _card_for(node, max_depth: int = 5):
     """Smallest ancestor that looks like one person's card."""
     current = node
+    name_only = None
     for _ in range(max_depth):
         current = current.parent
         if current is None or current.name in {"body", "html", "main"}:
-            return None
+            break
         text = " ".join(current.get_text(" ").split())
         if 3 <= len(text) <= 700:
             linkedin_count = sum(
@@ -496,20 +497,25 @@ def _card_for(node, max_depth: int = 5):
             )
             if linkedin_count > 1:
                 # Climbed into a container holding several people: stop.
-                return None
-            if _person_name_in(current):
+                break
+            name = _person_name_in(current)
+            if name and text != name:
                 return current
-    return None
+            if name and name_only is None:
+                name_only = current
+    return name_only
 
 
 def _person_name_in(card) -> str:
     candidates = []
-    for tag in card.find_all(["h2", "h3", "h4", "h5", "h6", "strong", "b", "p", "span", "div"], limit=40):
+    for tag in card.find_all(["h2", "h3", "h4", "h5", "h6", "strong", "b", "p", "span", "div", "a"], limit=40):
+        if tag.name == "a" and not classify_linkedin(tag.get("href", "")).is_person:
+            continue
         if tag.find(["h2", "h3", "h4", "h5", "div", "p"]) and tag.name in {"div", "p"}:
             continue
         text = " ".join(tag.get_text(" ").split())
         if looks_like_person_name(text):
-            weight = 3 if tag.name.startswith("h") else 2 if _NAME_CLASS.search(" ".join(tag.get("class", []))) else 1
+            weight = 4 if tag.name == "a" else 3 if tag.name.startswith("h") else 2 if _NAME_CLASS.search(" ".join(tag.get("class", []))) else 1
             candidates.append((weight, text))
     if not candidates:
         img = card.find("img", alt=True)
@@ -728,6 +734,8 @@ def deep_crawl_company(conn, company_id: str, *, fetcher: Fetcher | None = None,
     home_url = f"https://{domain}/"
     sitemap_cache: dict[str, list[str]] = {}
     attempted: dict[str, tuple[PageExtraction, int] | None] = {}
+    nested_team_pages: dict[str, list[str]] = {}
+    team_kinds = {"founders", "team", "leadership", "about"}
 
     def fetch_public(url):
         if isinstance(fetcher, SafeFetcher):
@@ -751,8 +759,33 @@ def deep_crawl_company(conn, company_id: str, *, fetcher: Fetcher | None = None,
             if delay and result.error != "robots_disallowed":
                 time.sleep(float(delay))
             if result.ok:
-                attempted[url] = (extract_page(result.text, result.final_url or url), result.status)
+                page_url = result.final_url or url
+                page = extract_page(result.text, page_url)
+                attempted[url] = (page, result.status)
+                if page.kind in team_kinds and normalize_domain(page_url) == normalize_domain(url):
+                    nested_team_pages[url] = [
+                        child for child in select_pages(page_url, result.text, max_pages=max_pages)
+                        if page_kind(child) in team_kinds
+                    ]
         return attempted[url]
+
+    def followups(candidates, *, probed=""):
+        """Prefer team links from fetched pages within the original request budget."""
+        pending = [(url, True) for url in candidates if url != probed]
+        pending[:0] = [(url, False) for url in nested_team_pages.get(probed, ())]
+        seen = {probed, normalize_url(home_url)}
+        if home and home.final_url:
+            seen.add(normalize_url(home.final_url))
+        while pending:
+            url, expand = pending.pop(0)
+            if url in seen or (url not in attempted and len(attempted) >= max_pages - 1):
+                continue
+            seen.add(url)
+            page = read_page(url)
+            if page:
+                yield page
+                if expand:
+                    pending[:0] = [(child, False) for child in nested_team_pages.get(url, ())]
 
     home = None
     failure = ""
@@ -766,12 +799,12 @@ def deep_crawl_company(conn, company_id: str, *, fetcher: Fetcher | None = None,
         # authoritative team page. A slim or empty team page leaves the full
         # homepage path available, including links that the sitemap omitted.
         candidates = select_pages(home_url, "", read_sitemap(home_url), max_pages=max_pages)
-        team = next((url for url in candidates if page_kind(url) in {"founders", "team", "leadership", "about"}), "")
+        team = next((url for url in candidates if page_kind(url) in team_kinds), "")
         probe = read_page(team) if team else None
         if probe and any(p.role in {"founder", "co_founder", "ceo", "cto"} and p.linkedin_url
                          and p.linkedin_association in {"structural", "jsonld"} for p in probe[0].people):
             pages.append(probe)
-            pages.extend(page for url in candidates if url != team and (page := read_page(url)))
+            pages.extend(followups(candidates, probed=team))
         else:
             cached = None
 
@@ -789,7 +822,7 @@ def deep_crawl_company(conn, company_id: str, *, fetcher: Fetcher | None = None,
             pages.append((home_page, home.status))
             if max_pages > 1:
                 candidates = select_pages(final_url, home.text, read_sitemap(final_url), max_pages=max_pages)
-                pages.extend(page for url in candidates if (page := read_page(url)))
+                pages.extend(followups(candidates))
 
     # The conditional insert also opens SQLite's write phase. On Postgres
     # lock the company against a concurrent domain change or merge until

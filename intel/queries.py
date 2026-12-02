@@ -326,6 +326,42 @@ def rank_people(conn, *, workspace_id: str, filters: dict | None = None, sort: s
     return {"total": int(total), "limit": limit, "offset": int(offset), "rows": items}
 
 
+def watched_founder_alerts(conn, workspace_id: str, *, since: str, limit: int = 50) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "WITH watched AS ("
+        "SELECT ci.entity_id AS person_id, MIN(ci.added_at) AS followed_at FROM collection_items ci "
+        "JOIN collections c ON c.collection_id=ci.collection_id "
+        "WHERE c.workspace_id=? AND ci.entity_type='person' GROUP BY ci.entity_id), "
+        "career AS (SELECT e.*, ROW_NUMBER() OVER (PARTITION BY e.person_id, e.to_snapshot_id "
+        "ORDER BY CASE e.event_type WHEN 'entered_stealth' THEN 0 WHEN 'founded_company' THEN 1 ELSE 2 END, "
+        "e.event_id) AS priority FROM watched w JOIN career_events e ON e.person_id=w.person_id "
+        "WHERE e.from_snapshot_id<>'' AND e.to_snapshot_id<>'' AND e.detected_at>=w.followed_at "
+        "AND e.detected_at>=? AND e.event_type IN ('founded_company','became_founder','entered_stealth')), "
+        "alerts AS ("
+        "SELECT event_id AS alert_id, person_id, event_type, detected_at, event_at, '' AS company_id, detail_json "
+        "FROM career WHERE priority=1 "
+        "UNION ALL SELECT cp.rel_id, cp.person_id, 'company_founder_link', cp.created_at, cp.start_date, "
+        "cp.company_id, '{}' FROM watched w JOIN company_people cp ON cp.person_id=w.person_id "
+        "WHERE cp.created_at>=w.followed_at AND cp.created_at>=? AND cp.source_url<>'' AND cp.is_current=1 "
+        "AND cp.verification IN ('verified','extracted') AND cp.relationship_type IN ('founder','co_founder') "
+        "UNION ALL SELECT o.observation_id, o.entity_id, 'declared_stealth', o.created_at, o.event_at, '', '{}' "
+        "FROM watched w JOIN discovery_observations o ON o.entity_id=w.person_id AND o.entity_type='person' "
+        "WHERE o.created_at>=w.followed_at AND o.created_at>=? AND o.event_type='declared_stealth' AND o.status='processed') "
+        "SELECT a.*, p.full_name, c.name AS company_name, c.primary_domain AS company_domain "
+        "FROM alerts a JOIN people p ON p.person_id=a.person_id AND p.status='active' "
+        "LEFT JOIN companies c ON c.company_id=a.company_id AND c.status='active' "
+        "WHERE a.company_id='' OR c.company_id IS NOT NULL "
+        "ORDER BY a.detected_at DESC, a.alert_id LIMIT ?",
+        (workspace_id, since, since, since, int(limit)),
+    ).fetchall()
+    items = []
+    for row in rows:
+        item = dict(row)
+        item["detail"] = loads(item.pop("detail_json"), {})
+        items.append(item)
+    return items
+
+
 # ------------------------------------------------------------ entity detail
 
 def company_detail(conn, company_id: str) -> dict[str, Any]:
