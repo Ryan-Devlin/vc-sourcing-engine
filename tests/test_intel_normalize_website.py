@@ -66,7 +66,8 @@ def test_person_name_helpers():
     ("VP Engineering", "", "executive"),
     ("Founding Engineer", "", "employee"),
     ("Former VP Engineering", "Advisors", "advisor"),
-    ("Founder of Acme", "Advisors", "founder"),
+    # An advisor who founded a different company is this company's advisor.
+    ("Founder of Acme", "Advisors", "advisor"),
     ("Board Member", "", "board_member"),
     ("", "Our Investors", "investor"),
     ("", "", "unknown"),
@@ -205,3 +206,50 @@ def test_safe_fetcher_checks_crawl_policy_before_requesting_redirect_target(monk
     result = website.SafeFetcher().fetch("https://vexlor.ai/", allowed=lambda url: not url.endswith("/private"))
     assert result.error == "robots_disallowed" and result.final_url == "https://vexlor.ai/private"
     assert requests == ["/"]
+
+
+# Patterns from real startup sites: testimonials, investors and page furniture
+# must never become a startup's founders.
+REAL_WORLD_HOME = """<html><head><meta property="og:site_name" content="Floorplane"></head><body>
+<h2>Loved by engineering teams</h2>
+<div class="testimonial card"><h3>Guillermo Quintana</h3><p class="role">CEO</p><p>Vexmark</p>
+<a href="https://www.linkedin.com/in/guillermo-quintana-synthetic">in</a></div>
+<p>Floorplane was started by Avery Lindqvist, co-founder and CEO, after years in robotics.</p>
+<p>"It changed how we ship," says Sahra Volkov, founder of Brightloom.</p>
+<nav><a class="card" href="/blog"><span class="title">Engineering Blog</span><span class="role">CEO</span></a></nav>
+</body></html>"""
+
+REAL_WORLD_TEAM = """<html><body>
+<h2>Our team</h2>
+<div class="team-member"><h3>Avery Lindqvist</h3><p class="role">Co-founder &amp; CEO</p>
+<a href="https://www.linkedin.com/in/avery-lindqvist-synthetic">LinkedIn</a></div>
+<div class="team-member"><h3>Blake Osei</h3><p class="role">Co-founder &amp; CTO at Floorplane</p></div>
+<div class="team-member"><h3>Corin Vale</h3><p class="role">CEO at Vexmark</p></div>
+<h2>Backed by</h2>
+<div class="team-member"><h3>Dana Ruiz</h3><p class="role">Founder of Gradient Labs</p></div>
+<h2>What founders say</h2>
+<div class="team-member"><h3>Emil Hart</h3><p class="role">Founder</p></div>
+</body></html>"""
+
+
+def test_homepage_testimonials_and_navigation_are_not_founders():
+    page = website.extract_page(REAL_WORLD_HOME, "https://floorplane.ai/")
+    assert {(p.full_name, p.role) for p in page.people} == {("Avery Lindqvist", "co_founder")}
+
+
+def test_team_page_keeps_its_founders_and_drops_other_companies_people():
+    page = website.extract_page(REAL_WORLD_TEAM, "https://floorplane.ai/team")
+    roles = {p.full_name: p.role for p in page.people}
+    assert roles == {"Avery Lindqvist": "co_founder", "Blake Osei": "co_founder", "Dana Ruiz": "investor"}
+
+
+def test_blog_pages_contribute_no_people_from_cards_or_prose():
+    html = REAL_WORLD_TEAM.replace("Our team", "Posts")
+    assert website.extract_page(html, "https://floorplane.ai/blog/launch").people == []
+
+
+def test_names_with_role_or_page_words_are_rejected():
+    for text in ("Engineering Blog", "Founder Christian Bach", "Karri Saarinen Co-founder", "Authors Jane Doe",
+                 "Angels Sidharth Kakkar", "Observability Spotlight Newsletter"):
+        assert not looks_like_person_name(text), text
+    assert looks_like_person_name("Karri Saarinen")

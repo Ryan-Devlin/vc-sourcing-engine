@@ -76,3 +76,16 @@ def test_the_classifier_writes_the_report_before_paying():
     submit = source.index("submitted = await claude_batch.submit(")
     after_submit = source.index("record_attempts()", submit)
     assert sync < submit < after_submit
+
+
+def test_the_digest_spends_from_the_shared_daily_allowance(tmp_path):
+    import daily_digest
+
+    conn = sqlite3.connect(tmp_path / "queue.sqlite3")
+    conn.execute("CREATE TABLE claude_calls (called_at TEXT NOT NULL, domain TEXT NOT NULL)")
+    reopened = sqlite3.connect(tmp_path / "queue.sqlite3")
+    with patch.object(continuous_pipeline, "connect_db", return_value=conn), \
+         patch.object(continuous_pipeline, "claude_allowance", return_value=2):
+        allowed = daily_digest.reserve_shared_claude_calls(["a-synthetic.ai", "b-synthetic.ai", "c-synthetic.ai"])
+    assert allowed == ["a-synthetic.ai", "b-synthetic.ai"]
+    assert [r[0] for r in reopened.execute("SELECT domain FROM claude_calls ORDER BY domain")] == allowed

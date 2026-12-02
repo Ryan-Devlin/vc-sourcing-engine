@@ -1600,6 +1600,46 @@ def create_monitoring_job(job_type: str, candidate_id: str = "") -> str:
     return job_id
 
 
+# Raw talent-monitor history is bounded. Scoring reads at most 240 days of
+# events (activity_windows, burst and owner-change detection) and payloads only
+# for the last 180; daily and monthly totals live in their own tables, and
+# GitHub's events API never returns anything older than ~90 days, so a deleted
+# event is never collected again.
+EVENT_KEEP_DAYS = 400
+EVENT_PAYLOAD_DAYS = 200
+MINIMUM_EVENT_DAYS = 240
+SCORE_SNAPSHOTS_KEPT = 20
+
+
+def prune_founder_history(*, now: datetime | None = None) -> dict[str, int]:
+    """Delete old raw GitHub events, strip old payloads, keep recent score history.
+
+    ``event_retention_days`` (when set) shortens event retention, never below
+    the 240 days scoring reads. Analyst reviews, notes and signals are untouched.
+    """
+    now = now or datetime.now(timezone.utc)
+    configured = int(founder_settings().get("event_retention_days") or 0)
+    keep_days = max(MINIMUM_EVENT_DAYS, min(EVENT_KEEP_DAYS, configured)) if configured > 0 else EVENT_KEEP_DAYS
+    with _store() as conn:
+        deleted = conn.execute(
+            "DELETE FROM founder_github_events WHERE event_created_at<?",
+            ((now - timedelta(days=keep_days)).isoformat(),),
+        ).rowcount
+        stripped = conn.execute(
+            "UPDATE founder_github_events SET payload_json='{}' WHERE event_created_at<? AND payload_json<>'{}'",
+            ((now - timedelta(days=EVENT_PAYLOAD_DAYS)).isoformat(),),
+        ).rowcount
+        snapshots = conn.execute(
+            "DELETE FROM founder_score_snapshots WHERE snapshot_id IN (SELECT snapshot_id FROM ("
+            "SELECT snapshot_id, ROW_NUMBER() OVER (PARTITION BY candidate_id ORDER BY calculated_at DESC, "
+            "snapshot_id DESC) AS position FROM founder_score_snapshots) ranked WHERE position>?)",
+            (SCORE_SNAPSHOTS_KEPT,),
+        ).rowcount
+        conn.commit()
+    return {"events_deleted": max(0, int(deleted or 0)), "payloads_stripped": max(0, int(stripped or 0)),
+            "score_snapshots_deleted": max(0, int(snapshots or 0))}
+
+
 def run_monitoring_job(job_id: str, *, client: GitHubClient | None = None) -> dict[str, Any]:
     with _store() as conn:
         job = conn.execute("SELECT * FROM founder_monitoring_jobs WHERE job_id=?", (job_id,)).fetchone()
@@ -1700,6 +1740,13 @@ def run_monitoring_job(job_id: str, *, client: GitHubClient | None = None) -> di
             # is reported on the job rather than raised, and the next run
             # retries it.
             retraction = {"error": str(exc)[:500]}
+    history: dict[str, Any] = {}
+    if job_type in {"github_collection", "full_refresh"}:
+        try:
+            history = prune_founder_history()
+        except Exception as exc:
+            # Housekeeping must not fail the collection it follows.
+            history = {"error": str(exc)[:500]}
 
     # A job that found nobody to work on is not a success. Reporting it as
     # "completed" is what let a collection job run every day for five days,
@@ -1710,7 +1757,7 @@ def run_monitoring_job(job_id: str, *, client: GitHubClient | None = None) -> di
     else:
         status = "completed" if not failed else "partial" if succeeded else "failed"
     with _store() as conn:
-        conn.execute("UPDATE founder_monitoring_jobs SET status=?,completed_at=?,attempted=?,succeeded=?,failed=?,detail_json=?,error=? WHERE job_id=?", (status, utc_now(), attempted, succeeded, failed, _json({"errors": errors[:50], **({"retraction": retraction} if retraction else {})}), errors[0]["error"] if errors and not succeeded else "", job_id)); conn.commit()
+        conn.execute("UPDATE founder_monitoring_jobs SET status=?,completed_at=?,attempted=?,succeeded=?,failed=?,detail_json=?,error=? WHERE job_id=?", (status, utc_now(), attempted, succeeded, failed, _json({"errors": errors[:50], **({"retraction": retraction} if retraction else {}), **({"history": history} if history else {})}), errors[0]["error"] if errors and not succeeded else "", job_id)); conn.commit()
     return {"job_id": job_id, "status": status, "attempted": attempted, "succeeded": succeeded, "failed": failed, "errors": errors}
 
 

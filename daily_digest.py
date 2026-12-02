@@ -330,9 +330,39 @@ def run_pending_claude_gate(
     )
     if not rows:
         return 0
+    allowed = set(reserve_shared_claude_calls([row["domain"] for row in rows]))
+    rows = [row for row in rows if row["domain"] in allowed]
+    if not rows:
+        return 0
     # The shared store path is selected from the same environment in the
     # Claude helper. Local tests and production therefore persist identically.
     return asyncio.run(_run_claude_diligence(rows, database=database))
+
+
+def reserve_shared_claude_calls(domains: list[str]) -> list[str]:
+    """Take calls from the platform's one daily Claude allowance, before paying.
+
+    The digest used to spend outside the 100-per-24-hours cap the pipeline and
+    the review queue share. Reserving first (a row per call in
+    ``claude_calls``) means a crash part-way still counts, and the pipeline's
+    retry cooldown skips these domains. Returns the domains allowed.
+    """
+    from continuous_pipeline import claude_allowance, connect_db
+    from continuous_pipeline import utc_now as pipeline_now
+
+    conn = connect_db()
+    try:
+        allowed = list(dict.fromkeys(domains))[: max(0, claude_allowance(conn))]
+        if allowed:
+            called_at = pipeline_now()
+            conn.executemany(
+                "INSERT INTO claude_calls(called_at, domain) VALUES (?, ?)",
+                [(called_at, domain) for domain in allowed],
+            )
+            conn.commit()
+        return allowed
+    finally:
+        conn.close()
 
 
 def _blurb(row: dict) -> str:
