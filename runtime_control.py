@@ -27,6 +27,7 @@ from common import (
 from db_backend import (
     acquire_advisory_lock_with_timeout,
     connect_postgres,
+    database_url,
     using_postgres,
 )
 
@@ -116,7 +117,9 @@ def _connect_runtime_control():
     # SQLite/JSON path. Own "runtime" schema so it can't collide with
     # classification_store/pipeline/ai_search/zone_universe, which all
     # likely share the same physical Postgres instance on Railway today.
-    database_key = os.getenv(RUNTIME_CONTROL_DATABASE_ENV_VAR, "").strip()
+    # The resolved URL, so a store that falls back to DATABASE_URL is keyed by
+    # it too (an empty key would match "never initialized" and skip the DDL).
+    database_key = database_url(RUNTIME_CONTROL_DATABASE_ENV_VAR)
     conn = connect_postgres(env_var=RUNTIME_CONTROL_DATABASE_ENV_VAR)
     if _runtime_schema_initialized_for == database_key:
         conn.execute("SET search_path TO runtime, public")

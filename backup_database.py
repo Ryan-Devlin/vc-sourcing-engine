@@ -32,7 +32,7 @@ from pathlib import Path
 
 from classification_store import utc_now
 from common import DATA
-from db_backend import connect_postgres, using_postgres
+from db_backend import connect_postgres, is_missing_table, using_postgres
 from object_storage import using_object_storage, write_bytes
 
 
@@ -177,7 +177,19 @@ def create_database_backup() -> dict[str, str]:
             "PIPELINE_DATABASE_URL, AI_SEARCH_DATABASE_URL, "
             "ZONE_UNIVERSE_DATABASE_URL) -- nothing to back up."
         )
-    return {target.name: _write_backup(target) for target in active}
+    written: dict[str, str] = {}
+    for target in active:
+        try:
+            written[target.name] = _write_backup(target)
+        except Exception as exc:
+            # A store whose worker has never run has no tables yet: there is
+            # nothing in it to lose, so it is skipped rather than failing the
+            # backup of everything else.
+            if not is_missing_table(exc):
+                raise
+    if not written:
+        raise RuntimeError("No subsystem on Postgres has any tables yet -- nothing to back up.")
+    return written
 
 
 if __name__ == "__main__":

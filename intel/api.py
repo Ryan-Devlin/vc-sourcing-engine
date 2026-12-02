@@ -56,12 +56,24 @@ def set_admin_checker(checker: Callable[[Request], bool]) -> None:
 
 
 def _secret() -> bytes:
+    """Key for member session cookies, or b"" when member sign-in is off.
+
+    A deployed server (GLASSWING_RUNTIME_MODE other than "local") needs
+    INTEL_SESSION_SECRET or an admin password; falling back to a built-in
+    value there would let anyone forge a session.
+    """
     explicit = os.getenv("INTEL_SESSION_SECRET", "").strip()
-    base = explicit or ("intel-member-session:" + os.getenv("GLASSWING_ADMIN_PASSWORD", "Glasswing"))
+    password = os.getenv("GLASSWING_ADMIN_PASSWORD", "")
+    deployed = os.getenv("GLASSWING_RUNTIME_MODE", "local").strip().lower() != "local"
+    if not explicit and not password and deployed:
+        return b""
+    base = explicit or ("intel-member-session:" + (password or "Glasswing"))
     return hashlib.sha256(base.encode()).digest()
 
 
 def _sign(member_id: str, expires: int) -> str:
+    if not _secret():
+        raise HTTPException(503, "Member sign-in is off until INTEL_SESSION_SECRET is set on this server.")
     sig = hmac.new(_secret(), f"{member_id}.{expires}".encode(), hashlib.sha256).hexdigest()
     return f"{member_id}.{expires}.{sig}"
 
@@ -72,6 +84,8 @@ def _verify(token: str) -> str:
         if int(expires) < int(time.time()):
             return ""
     except (ValueError, AttributeError):
+        return ""
+    if not _secret():
         return ""
     expected = hmac.new(_secret(), f"{member_id}.{expires}".encode(), hashlib.sha256).hexdigest()
     return member_id if hmac.compare_digest(sig, expected) else ""

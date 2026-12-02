@@ -27,16 +27,55 @@ _POOLS: dict[tuple[str, str, bool], Any] = {}
 _POOLS_LOCK = threading.Lock()
 
 
-def using_postgres(env_var: str = "DATABASE_URL") -> bool:
-    """Each logical database gets its own env-var gate.
+# Stores that keep their own schema in the shared database. On a fresh
+# install, setting DATABASE_URL alone puts every one of them in Postgres; a
+# store's own variable, when set, still wins.
+SHARED_DATABASE_ENV_VARS = (
+    "PIPELINE_DATABASE_URL",
+    "AI_SEARCH_DATABASE_URL",
+    "ZONE_UNIVERSE_DATABASE_URL",
+    "RUNTIME_CONTROL_DATABASE_URL",
+)
 
-    ai_search and zone_universe deliberately do NOT share the classification
-    store's `DATABASE_URL` -- that variable is already set in production, so
-    reusing it here would silently switch their search corpora over to an
-    empty Postgres database on the next deploy. Pass e.g.
-    `AI_SEARCH_DATABASE_URL` for those instead.
+
+def _separate_databases() -> bool:
+    return os.getenv("GLASSWING_SEPARATE_DATABASES", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def database_url(env_var: str = "DATABASE_URL") -> str:
+    """The connection string a logical store uses, or "" for local SQLite.
+
+    One `DATABASE_URL` is enough: the queue, the two search corpora and the
+    runtime controls fall back to it, each in its own schema. Without this,
+    a host that set only `DATABASE_URL` would leave those stores in SQLite
+    files on each container's disk -- lost on every redeploy, and different
+    in every service.
+
+    `GLASSWING_SEPARATE_DATABASES=true` restores the old rule (an unset store
+    variable means SQLite). That only matters for an installation whose
+    corpora still live in SQLite next to a Postgres classification store,
+    where falling back would point them at empty tables.
     """
-    return bool(os.getenv(env_var, "").strip())
+    value = os.getenv(env_var, "").strip()
+    if value or env_var not in SHARED_DATABASE_ENV_VARS or _separate_databases():
+        return value
+    return os.getenv("DATABASE_URL", "").strip()
+
+
+def is_missing_table(exc: BaseException) -> bool:
+    """A query hit a table its worker has not created yet.
+
+    Each worker creates its own tables on first run, so on a fresh install,
+    or one that does not run that worker, dashboards must read "nothing yet"
+    rather than fail.
+    """
+    text = str(exc).lower()
+    return "does not exist" in text and ("relation" in text or "schema" in text) or "no such table" in text
+
+
+def using_postgres(env_var: str = "DATABASE_URL") -> bool:
+    """Each logical database has its own variable; see ``database_url``."""
+    return bool(database_url(env_var))
 
 
 class PostgresConnection:
@@ -155,7 +194,9 @@ def _connection_pool(env_var: str, read_only: bool):
     from psycopg.rows import dict_row
     from psycopg_pool import ConnectionPool
 
-    url = os.environ[env_var]
+    url = database_url(env_var)
+    if not url:
+        raise KeyError(env_var)
     key = (env_var, url, read_only)
     with _POOLS_LOCK:
         pool = _POOLS.get(key)

@@ -28,8 +28,10 @@ def _live_postgres_url() -> str | None:
 
 
 def _clear_other_database_env(monkeypatch):
+    # The older split installation: only the classification store on Postgres.
     for var in ("PIPELINE_DATABASE_URL", "AI_SEARCH_DATABASE_URL", "ZONE_UNIVERSE_DATABASE_URL"):
         monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("GLASSWING_SEPARATE_DATABASES", "true")
 
 
 @pytest.mark.skipif(
@@ -94,6 +96,7 @@ def test_backup_only_covers_subsystems_actually_on_postgres(tmp_path, monkeypatc
     monkeypatch.setenv("PIPELINE_DATABASE_URL", url)
     monkeypatch.delenv("AI_SEARCH_DATABASE_URL", raising=False)
     monkeypatch.delenv("ZONE_UNIVERSE_DATABASE_URL", raising=False)
+    monkeypatch.setenv("GLASSWING_SEPARATE_DATABASES", "true")
     monkeypatch.setenv("GLASSWING_DB_BACKUP_ROOT", str(tmp_path))
 
     # Ensure the pipeline schema/tables exist regardless of test execution
@@ -117,3 +120,25 @@ def test_create_database_backup_refuses_local_mode(monkeypatch, tmp_path):
 
     with pytest.raises(RuntimeError, match="nothing to back up"):
         backup_database.create_database_backup()
+
+
+@pytest.mark.skipif(
+    _live_postgres_url() is None,
+    reason="set TEST_DATABASE_URL to a reachable Postgres to run this",
+)
+def test_one_database_url_backs_up_every_store_that_has_tables(tmp_path, monkeypatch):
+    # The default: every store falls back to DATABASE_URL. A store whose
+    # worker never ran has no tables yet and is skipped, not an error.
+    url = _live_postgres_url()
+    monkeypatch.setenv("DATABASE_URL", url)
+    for var in ("PIPELINE_DATABASE_URL", "AI_SEARCH_DATABASE_URL", "ZONE_UNIVERSE_DATABASE_URL",
+                "GLASSWING_SEPARATE_DATABASES"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("GLASSWING_DB_BACKUP_ROOT", str(tmp_path))
+    with connect_store():
+        pass
+
+    import backup_database
+
+    result = backup_database.create_database_backup()
+    assert "classification_store" in result

@@ -92,3 +92,61 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/ai-domain-search-engine/src:${{ github.workspace }}/zone-universe/src:${{ github.workspace }}
         run: python -m pytest tests ai-domain-search-engine/tests zone-universe/tests -q
+
+  # The deployable image: builds, starts against an empty Postgres, and serves
+  # the health checks and dashboards -- what any host will do on first deploy.
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: deploy_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t sourcing-platform:ci .
+
+      - name: Start web on an empty database
+        run: |
+          docker run -d --name web --network host \
+            -e DATABASE_URL=postgresql://postgres:postgres@localhost:5432/deploy_ci \
+            -e GLASSWING_ADMIN_PASSWORD=ci-admin-password \
+            -e PORT=8000 sourcing-platform:ci
+          for i in $(seq 1 60); do curl -sf http://localhost:8000/api/healthz && break; sleep 2; done
+
+      - name: Health checks and dashboards answer
+        run: |
+          curl -sf -c jar -X POST http://localhost:8000/api/auth/login \
+            -H 'content-type: application/json' -d '{"password":"ci-admin-password"}'
+          for route in / /api/health /api/intel/weekly-deal-flow /api/retention /api/funnel \
+                       /api/corpus/ai/stats /api/corpus/zone/stats; do
+            code=$(curl -s -b jar -o /dev/null -w '%{http_code}' "http://localhost:8000$route")
+            echo "$route $code"
+            test "$code" = 200
+          done
+
+      - name: Worker starts
+        run: |
+          docker run -d --name intel-worker --network host \
+            -e DATABASE_URL=postgresql://postgres:postgres@localhost:5432/deploy_ci \
+            sourcing-platform:ci python -m intel.worker
+          sleep 15
+          test "$(docker inspect -f '{{.State.Running}}' intel-worker)" = true
+
+      - name: Logs
+        if: always()
+        run: docker logs web 2>&1 | tail -50; docker logs intel-worker 2>&1 | tail -20

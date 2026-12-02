@@ -5,10 +5,12 @@ It is written to be self-contained.
 
 ## 1. Where things stand right now
 
-- **Branch:** `venture-intelligence-v2` (pushed). **PR:** #6 on
-  `Ryan-Devlin/glasswing-sourcing-private` — open, **not merged**.
-- **`main` auto-deploys to Railway.** Do not merge until the checklist in §8 is done.
-- Locally verified: 1,197 Python tests pass (`tests/`, `ai-domain-search-engine/tests`,
+- **PR #6 is merged into `main`** (2026-12-02). Work continues on `main`.
+- **Not hosted anywhere.** The app is built to deploy to any host from one
+  `Dockerfile` with one `DATABASE_URL`; `docker-compose.yml` runs it on one
+  machine. See `docs/DEPLOYMENT.md`. Keep it that way: durable state in
+  Postgres, settings in environment variables, no host-only features.
+- Locally verified: 1,217 Python tests pass (`tests/`, `ai-domain-search-engine/tests`,
   `zone-universe/tests`), frontend vitest 11/11, `npm run build` clean, and
   `tests/test_intel_postgres.py` against a local `postgres:16`. An automated
   browser walk-through of every page as admin and analyst found no errors
@@ -149,16 +151,18 @@ Tests with a live Postgres: `TEST_DATABASE_URL=postgresql://… pytest tests/tes
 `INTEL_LLM_ENABLED`, `INTEL_CRAWLER_USER_AGENT`, retention `INTEL_RETAIN_*_DAYS`.
 Full list with defaults: `.env.example` and `docs/intel/OPERATIONS.md`.
 
-## 8. Before merging PR #6
+## 8. Before the first deployment
 
-- [ ] CI green on the PR (includes the Postgres parity tests).
-- [ ] Set `INTEL_SESSION_SECRET` on the Railway `web` service.
-- [ ] Decide job runner: new Railway service from `railway.intel-worker.json`
-      (recommended), or `INTEL_WORKER_IN_WEB=true` on `web`.
-- [ ] After deploy, watch DB volume during the first `legacy_screening` backfill
-      (it pages through the screening table 500 rows per scheduler hour).
-- [ ] Run `python backup_database.py` once after first use; confirm an `intel` archive.
-- [ ] Set your firm's branding in the app: Settings → Branding.
+Follow `docs/DEPLOYMENT.md`. In short:
+
+- [ ] Postgres, and `DATABASE_URL` on every service.
+- [ ] `GLASSWING_ADMIN_PASSWORD` and `INTEL_SESSION_SECRET` on web (a deployed
+      server refuses the built-in local defaults).
+- [ ] Run web and the intel worker; add the discovery workers as needed.
+- [ ] Watch database size during the first `legacy_screening` backfill
+      (500 rows per scheduler hour).
+- [ ] Read Operations → Data retention before setting `LEGACY_RETENTION_APPLY=true`.
+- [ ] Back up once after first use; set your firm's branding (Settings → Branding).
 
 ## 9. Next work, in priority order
 
