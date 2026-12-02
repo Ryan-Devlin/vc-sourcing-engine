@@ -289,6 +289,13 @@ MIT_DELTA_V = {
     "url": "https://entrepreneurship.mit.edu/accelerator/2026-delta-v/",
     "card": ".fusion-text:has(> h1)", "name": "h1", "website": "a[href]", "description": "h3",
 }
+NYU_SUMMER_LAUNCHPAD = {
+    "url": "https://entrepreneur.nyu.edu/blog/2026/06/03/meet-the-2026-nyu-summer-launchpad-cohort/",
+    "card": ".article-content > h2 ~ hr + p:has(> a[href]:first-child):has(> span)",
+    "name": ":scope > a[href]:first-child",
+    "website": ":scope > a[href]:first-child",
+    "description": ":scope",
+}
 
 
 class UniversityPageProvider(ApprovedRosterProvider):
@@ -305,7 +312,7 @@ class UniversityPageProvider(ApprovedRosterProvider):
 
     @staticmethod
     def _configs():
-        selected = loads(os.getenv("INTEL_UNIVERSITY_VENTURE_PAGES"), [MIT_DELTA_V])
+        selected = loads(os.getenv("INTEL_UNIVERSITY_VENTURE_PAGES"), [MIT_DELTA_V, NYU_SUMMER_LAUNCHPAD])
         return selected[:4] if isinstance(selected, list) else []
 
     @staticmethod
@@ -335,8 +342,9 @@ class UniversityPageProvider(ApprovedRosterProvider):
     def fetch(self, watermark, limit):
         configs = self._configs()
         state = loads(watermark, {}) if watermark.startswith("{") else {}
-        cursor = int(state.get("cursor", 0)) % len(configs)
-        cfg = configs[cursor]
+        # Match the scheduler's UTC window so a failed page cannot hold up the next school.
+        hour = int(datetime.now(timezone.utc).timestamp()) // 3600
+        cfg = configs[(hour // self.interval_hours) % len(configs)]
         url = cfg["url"]
         if not RobotsPolicy(self.fetcher).allowed(url):
             raise RuntimeError("University page is disallowed by robots.txt")
@@ -344,20 +352,20 @@ class UniversityPageProvider(ApprovedRosterProvider):
         page_url = response.final_url or url
         if not response.ok or self._university_host(page_url) != self._university_host(url):
             raise RuntimeError(f"University page unavailable (HTTP {response.status})")
-        fingerprint = content_hash(response.text)
+        cards = BeautifulSoup(response.text, "html.parser").select(cfg["card"], limit=100)
+        fingerprint = content_hash([str(card) for card in cards])
         pages = state.get("pages", {})
         previous = pages.get(url, {})
         offset = int(previous.get("offset", 0)) if previous.get("hash") == fingerprint else 0
-        next_cursor = (cursor + 1) % len(configs)
         if previous.get("hash") == fingerprint and previous.get("finished"):
-            return [], dumps({"cursor": next_cursor, "pages": pages})
+            return [], watermark
         cap = max(1, min(limit, self.batch_limit))
-        cards = BeautifulSoup(response.text, "html.parser").select(cfg["card"], limit=100)
         seen = set()
         items = []
         for card in cards[offset:offset + cap]:
             heading = card.select_one(cfg["name"])
-            name = _text(heading.get_text(" ", strip=True), 160) if heading else ""
+            heading_text = heading.get_text(" ", strip=True) if heading else ""
+            name = _text(heading_text, 160).rstrip(":").rstrip()
             if not name:
                 continue
             sites = {}
@@ -374,10 +382,16 @@ class UniversityPageProvider(ApprovedRosterProvider):
             if domain in seen:
                 continue
             seen.add(domain)
-            description = card.select_one(cfg["description"]) if cfg.get("description") else None
+            description_selector = cfg.get("description")
+            summary = ""
+            if description_selector == ":scope":
+                summary = card.get_text(" ", strip=True).removeprefix(heading_text).lstrip(" :")
+            elif description_selector:
+                description = card.select_one(description_selector)
+                if description:
+                    summary = description.get_text(" ", strip=True)
             row = {"startup_id": content_hash([url, domain])[:24], "source_url": page_url,
-                   "company_url": website_url, "company_name": name,
-                   "description": description.get_text(" ", strip=True) if description else ""}
+                   "company_url": website_url, "company_name": name, "description": summary}
             items.extend(self._observations(row))
             if cfg.get("founder"):
                 for founder in card.select(cfg["founder"], limit=4):
@@ -387,12 +401,12 @@ class UniversityPageProvider(ApprovedRosterProvider):
                         "founder_linkedin": link.get("href", "") if link else "",
                     })
                     items.extend(obs for obs in founder_items if obs.subject_type == "person")
-        if not items and not offset:
-            raise ValueError("University page yielded no venture cards with explicit company websites")
         next_offset = offset + cap
+        if not items and not offset and next_offset >= len(cards):
+            raise ValueError("University page yielded no venture cards with explicit company websites")
         pages = {src["url"]: pages[src["url"]] for src in configs if src["url"] in pages}
         pages[url] = {"hash": fingerprint, "offset": next_offset, "finished": next_offset >= len(cards)}
-        return items, dumps({"cursor": next_cursor, "pages": pages})
+        return items, dumps({"pages": pages})
 
 
 for _provider in (ShowHNProvider, CrossrefProvider, AcceleratorRosterProvider, UniversityRosterProvider, UniversityPageProvider):

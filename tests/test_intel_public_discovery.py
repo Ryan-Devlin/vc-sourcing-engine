@@ -1,7 +1,11 @@
 """Discovery adapters use bounded public pulls and produce attributable leads."""
 
 import json
+from datetime import datetime
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
+
+import pytest
 
 from intel import discovery, entities, jobs, mandates, pipeline, queries, signals, website, workspaces
 from intel.providers import public
@@ -118,7 +122,41 @@ def test_university_pages_read_structural_venture_cards_and_cache_unchanged_page
                                filters={"field": "discovery_source", "value": provider.name})["rows"]
     assert row["full_name"] == "Avery Synthetic"
     assert row["company"]["primary_domain"] == "synthetic-orchard.ai"
+    provider.fetcher.routes[url] += '<footer><a href="https://new-sponsor.example.net">New sponsor</a></footer>'
     assert provider.fetch(watermark, 30)[0] == []
+
+
+def test_default_university_sources_rotate_after_failure_and_scope_nyu_company_links(monkeypatch):
+    monkeypatch.delenv("INTEL_UNIVERSITY_VENTURE_PAGES", raising=False)
+    cycle = 2
+    provider = public.UniversityPageProvider()
+    monkeypatch.setattr(public, "datetime", SimpleNamespace(
+        now=lambda tz: datetime.fromtimestamp(cycle * provider.interval_hours * 3600, tz),
+    ))
+    mit = public.MIT_DELTA_V["url"]
+    nyu = public.NYU_SUMMER_LAUNCHPAD["url"]
+    provider.fetcher = _Fetcher({
+        mit: website.FetchResult(mit, mit, 503),
+        nyu: """
+        <div class="article-content">
+          <hr><p><a href="https://alumni.example.org">An alum</a><span>Past cohort</span></p>
+          <h2>Meet the teams</h2>
+          <hr><p><a href="https://nyu-synthetic.ai">Atlas Synthetic:</a>
+                 <span>Inventory automation</span> for distributors.</p>
+          <p><strong>Team:</strong><a href="https://www.linkedin.com/in/nyu-synthetic">Avery Synthetic</a></p>
+          <hr><p><a href="https://sponsors.example.net">Sponsor</a></p>
+        </div>
+        """,
+    })
+    with pytest.raises(RuntimeError, match="HTTP 503"):
+        provider.fetch("", 32)
+    cycle += 1
+    [observation], watermark = provider.fetch("", 32)
+    assert observation.original_url == nyu.rstrip("/")
+    assert observation.domain == "nyu-synthetic.ai"
+    assert observation.company_name == "Atlas Synthetic"
+    assert observation.company_fields["description"] == "Inventory automation for distributors."
+    assert provider.fetch(watermark, 32) == ([], watermark)
 
 
 def test_rankings_switch_versions_and_backfill_in_bounded_jobs(intel_conn):
@@ -164,4 +202,6 @@ class _Fetcher:
             return website.FetchResult(url, url, 404)
         body = self.routes.get(urlsplit(url)._replace(query="").geturl())
         assert body is not None, url
+        if isinstance(body, website.FetchResult):
+            return body
         return website.FetchResult(url, url, 200, text=body if isinstance(body, str) else json.dumps(body))

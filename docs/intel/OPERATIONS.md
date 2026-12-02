@@ -53,7 +53,10 @@ TEST_DATABASE_URL=postgresql://… .venv/bin/python -m pytest tests/test_intel_p
 | `INTEL_ENRICHMENT_PROVIDER` | unset → disabled | `apify` or `mock` |
 | `APIFY_*` | see PROVIDERS.md | Apify adapter |
 | `INTEL_LLM_ENABLED`, `INTEL_LLM_MODEL`, `INTEL_LLM_MODEL_<TASK>` | false / `claude-opus-5-5` | Optional LLM layer (uses `ANTHROPIC_API_KEY`) |
-| `CRUNCHBASE_API_KEY`, `INTEL_ACCELERATOR_SOURCES`, `INTEL_UNIVERSITY_SOURCES`, `INTEL_RESEARCH_PROVIDER` | unset | Extension points; inert until implemented |
+| `INTEL_UNIVERSITY_PAGES_ENABLED`, `INTEL_UNIVERSITY_VENTURE_PAGES` | true / MIT and NYU rosters | Rotate across up to four official university venture pages |
+| `INTEL_ACCELERATOR_SOURCES`, `INTEL_UNIVERSITY_SOURCES`, `INTEL_CROSSREF_TOPICS` | unset | Enable approved accelerator or university CSV rosters and topic-based Crossref discovery |
+| `CRUNCHBASE_API_KEY`, `INTEL_CRUNCHBASE_ENABLED`, `INTEL_CRUNCHBASE_DOMAINS` | unset / false / unset | Enable licensed funding history for an explicit shortlist |
+| `INTEL_RESEARCH_PROVIDER` | unset | Reserved for licensed research adapters |
 
 ## Deployment (Railway)
 

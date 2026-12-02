@@ -29,7 +29,7 @@ counted as duplicates rather than re-applied.
 | `show_hn` | Official Hacker News Show HN API, external product/project domains only | On by default. One list and up to 24 item requests per six-hour window. |
 | `crossref_research` | Recent papers and authors with authenticated ORCID | Set `INTEL_CROSSREF_TOPICS`. One query per day and at most 24 author–paper observations. |
 | `accelerator_directories`, `university_directories` | Approved CSV rosters of companies and founders | Set one approved public HTTPS CSV URL per provider. Up to 100 source rows per day. |
-| `university_venture_pages` | Official .edu cohort pages with named venture cards | MIT delta v included. One page checked per weekly cycle. |
+| `university_venture_pages` | Official .edu cohort pages with named venture cards | MIT delta v and NYU Summer Launchpad included. One page checked per weekly cycle. |
 | `crunchbase` | Licensed organization funding history | Off until the key, enable flag and domain shortlist are set. |
 | `research_databases` | — | Reserved for licensed research adapters |
 | `manual`, `csv_import` | UI/API | Push-style (`intel/providers/manual.py`) |
@@ -64,14 +64,16 @@ threshold, exploration slice and page budget.
 
 ### University venture pages
 
-The worker starts with MIT's official delta v Demo Day cohort. It checks
-robots.txt, skips re-parsing unchanged HTML and takes company domains from
-links inside each named venture card. Founder data comes from explicitly
-configured founder elements. Disable the provider with
+The worker rotates weekly between MIT's 2026 delta v Demo Day cohort and
+NYU's 2026 Summer Launchpad cohort. It checks robots.txt, skips unchanged
+venture cards and takes company domains from links inside each named venture
+card. Founder data comes from explicitly configured founder elements.
+Disable the provider with
 `INTEL_UNIVERSITY_PAGES_ENABLED=false`. To replace the list, set
 `INTEL_UNIVERSITY_VENTURE_PAGES` to a JSON array of up to four objects with
 `url`, `card`, `name`, and `website` CSS selectors. The `description`
-and `founder` selectors are optional. Use official HTTPS .edu pages.
+and `founder` selectors are optional. Use `:scope` for a description that
+shares the card's text with a leading venture name. Use official HTTPS .edu pages.
 
 ### Startup Form D
 
