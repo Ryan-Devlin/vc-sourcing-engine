@@ -98,10 +98,11 @@ migration order are in [`LEGACY_DECOUPLING.md`](LEGACY_DECOUPLING.md).
 - Intel retention does not see legacy human decisions (`manual_decisions`,
   `tracked_domains`): a company reviewed only in the legacy screens counts as
   unreviewed in intel. The legacy record itself is untouched.
-- Claude spend outside the shared legacy cap: the daily digest (5 a day),
-  Form D domain lookups (off by default, 1 a day) and competitive landscape
-  (admin-triggered, uncapped). The cap is counted after each call, not
-  reserved before it, so concurrent web and pipeline calls can overshoot it
+- Claude spend outside the shared legacy cap: Form D domain lookups (off by
+  default, 1 a day) and competitive landscape (admin-triggered; not
+  auto-retried after a possibly billed failure). The daily digest reserves
+  from the shared cap. The pipeline counts its calls after each run (including
+  failed runs), so concurrent web and pipeline calls can overshoot the cap
   slightly.
 - Workspace-specific scoring configs can be created and run, but mandate
   composites read the system-default score runs.
@@ -120,8 +121,9 @@ migration order are in [`LEGACY_DECOUPLING.md`](LEGACY_DECOUPLING.md).
   so "first institutional round" preferences resolve to unknown.
 - Collections are added from entity pages only (no bulk add), and the graph
   view is a simple radial layout.
-- The UI's ranking rows issue a few per-row lookups; fine at 50 rows per page,
-  worth folding into the main query before raising page sizes.
+- Ranking pages look up each page's extra columns in one batched query per
+  column (not per row); only sorting founders by recent activity aggregates
+  across all founders.
 
 ## Before deploying
 

@@ -267,20 +267,29 @@ def rank_people(conn, *, workspace_id: str, filters: dict | None = None, sort: s
     elif sort == "recent_activity":
         order = "CASE WHEN la.latest IS NULL THEN 1 ELSE 0 END, la.latest DESC"
     total = conn.execute(f"SELECT count(*) AS n FROM people p WHERE p.status='active' AND {where}", params).fetchone()["n"]
+    latest_sql = ("SELECT entity_id, MAX(CASE WHEN event_at<>'' THEN event_at ELSE detected_at END) AS latest FROM signals "
+                  "WHERE entity_type='person' AND active=1 AND category='founder_temperature'")
+    # Aggregating every founder's signals is only needed to sort by them; for
+    # display, the page's own rows are looked up afterwards.
+    by_activity = sort == "recent_activity"
     rows = conn.execute(
         f"SELECT p.person_id, p.full_name, p.headline, p.location, p.linkedin_url, p.quality_score, p.quality_state, "
         f"p.temperature_score, p.temperature_state, p.data_confidence, p.data_completeness, p.created_at, "
-        f"tf.fit AS thesis_fit, la.latest AS latest_signal_at FROM people p "
+        f"tf.fit AS thesis_fit{', la.latest AS latest_signal_at' if by_activity else ''} FROM people p "
         f"LEFT JOIN (SELECT cp.person_id, MAX(me.thesis_fit) AS fit FROM company_people cp JOIN mandate_evaluations me "
         f"ON me.entity_type='company' AND me.entity_id=cp.company_id AND me.mandate_id=? AND me.mandate_version_id=? AND me.workspace_id=? AND "
         f"me.is_latest=1 AND me.eligibility<>'ineligible' GROUP BY cp.person_id) tf ON tf.person_id=p.person_id "
-        f"LEFT JOIN (SELECT entity_id, MAX(CASE WHEN event_at<>'' THEN event_at ELSE detected_at END) AS latest FROM signals "
-        f"WHERE entity_type='person' AND active=1 AND category='founder_temperature' GROUP BY entity_id) la ON la.entity_id=p.person_id "
-        f"WHERE p.status='active' AND {where} ORDER BY {order}, p.person_id LIMIT ? OFFSET ?",
+        + (f"LEFT JOIN ({latest_sql} GROUP BY entity_id) la ON la.entity_id=p.person_id " if by_activity else "")
+        + f"WHERE p.status='active' AND {where} ORDER BY {order}, p.person_id LIMIT ? OFFSET ?",
         (mandate_id, version_id, workspace_id, *params, limit, int(offset))).fetchall()
     if not rows:
         return {"total": int(total), "limit": limit, "offset": int(offset), "rows": []}
     ids = [row["person_id"] for row in rows]
+    latest: dict[str, str] = {}
+    if not by_activity:
+        marks = ",".join("?" for _ in ids)
+        latest = {r["entity_id"]: r["latest"] for r in conn.execute(
+            f"{latest_sql} AND entity_id IN ({marks}) GROUP BY entity_id", ids)}
     companies = _first_by_entity(
         conn, ids=ids, entity="cp.person_id",
         columns="c.company_id, c.name, c.primary_domain, cp.relationship_type, cp.title",
@@ -316,6 +325,8 @@ def rank_people(conn, *, workspace_id: str, filters: dict | None = None, sort: s
     for row in rows:
         item = dict(row)
         person_id = item["person_id"]
+        if not by_activity:
+            item["latest_signal_at"] = latest.get(person_id)
         item["company"] = companies.get(person_id)
         item["current_position"] = positions.get(person_id)
         item["top_signal"] = top_signals.get(person_id)
