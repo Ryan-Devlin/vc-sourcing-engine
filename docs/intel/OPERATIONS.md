@@ -46,6 +46,7 @@ TEST_DATABASE_URL=postgresql://… .venv/bin/python -m pytest tests/test_intel_p
 | `INTEL_WORKER_IN_WEB` | false | Run the worker loop inside the web service |
 | `INTEL_WORKER_INTERVAL_SECONDS` / `INTEL_WORKER_BATCH` | 30–60 / 25 | Worker cadence |
 | `INTEL_BRIDGE_MIN_WORDS` / `INTEL_BRIDGE_MIN_FIT` | 40 / 25 | Which legacy screening rows are bridged |
+| `INTEL_BRIDGE_BUCKETS` | `priority,review` | Which screener buckets are bridged. Its hard rejects are left out so they do not each become a company to crawl and store; add `reject` for a thesis that differs from the screener's |
 | `INTEL_RDAP_ENABLED` / `_DAILY_LIMIT` / `_MIN_INTERVAL_SECONDS` | true / 300 / 1.5 | RDAP lookups for tracked companies |
 | `INTEL_ZONE_BRIDGE` | auto | Zone worker records CZDS first-seen dates (auto = only with shared Postgres) |
 | `INTEL_RETAIN_*_DAYS` | 14/90/30/400/30 | Retention for jobs, dead jobs, provider runs, usage, failed LLM calls |

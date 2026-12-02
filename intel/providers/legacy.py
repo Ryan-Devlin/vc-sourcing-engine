@@ -137,6 +137,13 @@ class LegacyScreeningProvider:
 
     @staticmethod
     def _retained(row: dict[str, Any], min_words: int, min_fit: int) -> bool:
+        # Only what the screener judged worth a look. Its hard rejects (about
+        # half of everything it sees) would otherwise each become a company
+        # here to crawl, score and store. A workspace whose thesis differs
+        # from the screener's can widen this, e.g. "priority,review,reject".
+        buckets = {b.strip() for b in os.getenv("INTEL_BRIDGE_BUCKETS", "priority,review").split(",") if b.strip()}
+        if row["routing_bucket"] not in buckets:
+            return False
         if row["routing_bucket"] == "ghost":
             return False
         reason = str(row["routing_reason"] or "")

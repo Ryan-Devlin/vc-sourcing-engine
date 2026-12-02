@@ -147,3 +147,15 @@ def test_scheduled_refreshes_only_rebuy_tracked_founders(intel_conn):
                                                "2025-06-01T00:00:00Z", "2025-06-01T00:00:00Z"))
     assert enrichment.due_for_refresh(conn, provider="mock") == [tracked]
     assert enrichment.automatic_basis(conn, untracked, scheduled=True) == ""
+
+
+def test_the_screener_bridge_imports_only_what_it_judged_worth_a_look(monkeypatch):
+    from intel.providers.legacy import LegacyScreeningProvider
+
+    row = {"routing_bucket": "reject", "routing_reason": "consumer_b2c_product", "availability_status": "live",
+           "word_count": 400, "fit_score": 30}
+    monkeypatch.delenv("INTEL_BRIDGE_BUCKETS", raising=False)
+    assert not LegacyScreeningProvider._retained(row, 40, 25)
+    assert LegacyScreeningProvider._retained({**row, "routing_bucket": "review"}, 40, 25)
+    monkeypatch.setenv("INTEL_BRIDGE_BUCKETS", "priority,review,reject")
+    assert LegacyScreeningProvider._retained(row, 40, 25)

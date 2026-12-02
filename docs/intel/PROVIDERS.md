@@ -36,8 +36,9 @@ counted as duplicates rather than re-applied.
 
 Bridges never write to legacy stores and add nothing to the CertStream
 listener's hot path. Storage policy: only companies the legacy screening
-retained are copied (not ghost, not parked/placeholder, live content, and ≥40
-words or a legacy fit ≥25: `INTEL_BRIDGE_MIN_WORDS`, `INTEL_BRIDGE_MIN_FIT`).
+judged worth a look are copied -- its `priority` and `review` buckets
+(`INTEL_BRIDGE_BUCKETS`), not ghost, not parked/placeholder, live content, and
+≥40 words or a legacy fit ≥25 (`INTEL_BRIDGE_MIN_WORDS`, `INTEL_BRIDGE_MIN_FIT`).
 
 ### Public discovery and approved rosters
 
