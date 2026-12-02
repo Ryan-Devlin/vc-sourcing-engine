@@ -805,6 +805,16 @@ async def run() -> None:
         attempted_domains = [
             stable_domain(row.get("domain", "")) for row in plan.sync
         ]
+
+        def record_attempts() -> None:
+            # Written before each paid step as well as at the end, so a run
+            # that dies part-way still tells the pipeline what it paid for.
+            if options.attempt_report:
+                atomic_write_json(Path(options.attempt_report), {
+                    "attempted_domains": [d for d in attempted_domains if d],
+                })
+
+        record_attempts()
         raw_results = await asyncio.gather(*[
             classify(client, sem, row, options.model)
             for row in plan.sync
@@ -863,6 +873,7 @@ async def run() -> None:
             )
             if submitted:
                 attempted_domains.extend(stable_domain(row.get("domain", "")) for row in plan.batched)
+                record_attempts()
                 print(
                     f"Batch submitted | id={submitted} | "
                     f"candidates={len(entries)} | half-price tier"

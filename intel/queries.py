@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 
-from . import entities, signals
+from . import entities, retention, signals
 from .util import loads
 
 MAX_PAGE = 200
@@ -386,6 +386,9 @@ def company_detail(conn, company_id: str) -> dict[str, Any]:
         if funding["source"] == "sec_form_d":
             funding["offering_amount_usd"] = payload.get("offering_amount") or None
         company["funding"].append(funding)
+    if company["total_raised_usd"] is None:
+        company["total_raised_usd"] = entities.total_raised_from_rounds(company["funding"])
+    company["retention"] = retention.schedule(conn, company)
     company["observations"] = [{**dict(r), "payload": loads(r["payload_json"], {})} for r in conn.execute(
         "SELECT observation_id, provider, external_id, event_type, event_at, discovered_at, original_url, confidence, "
         "payload_json FROM discovery_observations WHERE entity_type='company' AND entity_id=? ORDER BY discovered_at",
@@ -430,6 +433,17 @@ def person_detail(conn, person_id: str) -> dict[str, Any]:
     return person
 
 
+def _funding_label(row) -> str:
+    """'Funding: Series A · $3,500,000' rather than 'Funding: series_a 3500000'."""
+    if row["source"] == "sec_form_d":
+        kind = "SEC Form D offering notice"
+    else:
+        words = " ".join(w.upper() if len(w) == 1 else w for w in str(row["round_type"] or "round").replace("_", " ").split())
+        kind = words[:1].upper() + words[1:]
+    amount = row["amount_usd"]
+    return f"Funding: {kind}" if amount is None else f"Funding: {kind} · ${int(amount):,}"
+
+
 def timeline(conn, entity_type: str, entity_id: str, *, workspace_id: str = "") -> list[dict[str, Any]]:
     """Unified chronology. ``event_at`` = when it happened (may be unknown);
     ``observed_at`` = when this platform learned of it."""
@@ -459,8 +473,7 @@ def timeline(conn, entity_type: str, entity_id: str, *, workspace_id: str = "") 
                 add("domain", f"{row['event_type'].replace('_', ' ')} · {row['domain']}", row["event_at"], row["observed_at"],
                     row["source_provider"])
         for row in conn.execute("SELECT * FROM funding_events WHERE company_id=?", (company_id,)):
-            add("funding", f"Funding: {row['round_type']} {row['amount_usd'] or ''}".strip(), row["announced_on"],
-                row["created_at"], row["source"])
+            add("funding", _funding_label(row), row["announced_on"], row["created_at"], row["source"])
     for s in conn.execute("SELECT * FROM signals WHERE entity_type=? AND entity_id=?", (entity_type, entity_id)):
         add("signal", s["explanation"] or s["signal_type"], s["event_at"], s["detected_at"], s["source"],
             signal_type=s["signal_type"], active=bool(s["active"]))

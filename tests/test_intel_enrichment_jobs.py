@@ -50,7 +50,7 @@ def test_scheduled_refresh_is_provider_scoped_capped_and_prioritizes_tracked_fou
 def test_queued_enrichment_does_not_switch_providers_when_configuration_changes(intel_conn, monkeypatch):
     pid = _person(intel_conn)
     enrichment.set_provider_override(MockEnrichmentProvider(profiles()))
-    enrichment.request_enrichment(intel_conn, pid)
+    enrichment.request_enrichment(intel_conn, pid, reason="manual:test")
     monkeypatch.setenv("APIFY_API_TOKEN", "synthetic")
     monkeypatch.setenv("APIFY_LINKEDIN_ACTOR_ID", "synthetic/actor")
     monkeypatch.setenv("APIFY_ENRICHMENT_ENABLED", "true")
@@ -138,7 +138,7 @@ def test_domain_crawl_queues_only_credible_builder_profiles_when_apify_is_valida
 def test_disabled_provider_is_default_and_app_works_without_credentials(intel_conn):
     pid = _person(intel_conn)
     assert enrichment.active_provider().name == "disabled"
-    result = enrichment.request_enrichment(intel_conn, pid)
+    result = enrichment.request_enrichment(intel_conn, pid, reason="manual:test")
     assert result["state"] == "provider_disabled"
     assert enrichment.enrichment_state(intel_conn, pid)[0]["state"] == "provider_disabled"
     assert intel_conn.execute("SELECT count(*) AS n FROM jobs").fetchone()["n"] == 0
@@ -256,6 +256,13 @@ def test_apify_worker_batches_harvest_profiles_and_reconciles_cost(intel_conn, m
     enrichment.set_provider_override(provider)
     tobias = _person(intel_conn)
     mara = _person(intel_conn, MARA_URL, "Mara Quintel")
+    # Mara's request is automatic: her startup's own site links her profile.
+    company = entities.upsert_company(intel_conn, domain="quintel-synthetic.ai")[0]
+    entities.link_person_company(intel_conn, person_id=mara, company_id=company, relationship_type="founder")
+    intel_conn.execute(
+        "INSERT INTO person_extractions(extraction_id,crawl_id,company_id,person_id,full_name,role,linkedin_url,"
+        "linkedin_association,extracted_at) VALUES ('px_mara','crawl_1',?,?,'Mara Quintel','founder',?,'structural',"
+        "'2026-11-30T00:00:00Z')", (company, mara, MARA_URL))
     enrichment.request_enrichment(intel_conn, mara)
     enrichment.request_enrichment(intel_conn, tobias, reason="manual:test")
     submitted = jobs.run_pending(intel_conn, queues=["founder_enrichment"], max_jobs=4)
@@ -300,7 +307,7 @@ def test_apify_daily_budget_blocks_further_runs(intel_conn, monkeypatch):
 def test_person_without_linkedin_needs_manual_review(intel_conn):
     enrichment.set_provider_override(MockEnrichmentProvider(profiles()))
     pid = entities.upsert_person(intel_conn, full_name="Ines Halvorsen")[0]
-    assert enrichment.request_enrichment(intel_conn, pid)["state"] == "manual_review_required"
+    assert enrichment.request_enrichment(intel_conn, pid, reason="manual:test")["state"] == "manual_review_required"
 
 
 def test_mock_not_found_never_invents_a_profile(intel_conn):
@@ -327,11 +334,11 @@ def test_mock_enrichment_populates_normalized_history(intel_conn):
 def test_fresh_profiles_are_not_re_enriched(intel_conn):
     provider = MockEnrichmentProvider(profiles())
     pid = _person(intel_conn)
-    enrichment.request_enrichment(intel_conn, pid, provider=provider)
+    enrichment.request_enrichment(intel_conn, pid, provider=provider, reason="manual:test")
     enrichment.run_enrichment(intel_conn, pid, provider=provider)
-    again = enrichment.request_enrichment(intel_conn, pid, provider=provider)
+    again = enrichment.request_enrichment(intel_conn, pid, provider=provider, reason="manual:test")
     assert again["reason"] == "fresh"
-    forced = enrichment.request_enrichment(intel_conn, pid, provider=provider, force=True)
+    forced = enrichment.request_enrichment(intel_conn, pid, provider=provider, force=True, reason="manual:test")
     assert forced["state"] == "queued"
 
 

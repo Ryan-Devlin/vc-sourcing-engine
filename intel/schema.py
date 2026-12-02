@@ -827,4 +827,19 @@ MIGRATIONS: list[tuple[int, str, str]] = [
         CREATE INDEX IF NOT EXISTS idx_company_people_founder_created
             ON company_people(created_at) WHERE relationship_type IN ('founder', 'co_founder') AND is_current=1;
     """),
+    (5, "retention: disqualified companies and pruned domains", """
+        -- status='disqualified' takes a company off every list early; why and when.
+        ALTER TABLE companies ADD COLUMN disqualified_reason TEXT NOT NULL DEFAULT '';
+        ALTER TABLE companies ADD COLUMN disqualified_at TEXT NOT NULL DEFAULT '';
+        -- Domains whose records retention deleted. Automatic sources skip them,
+        -- so a deleted startup is not re-created, re-crawled or re-enriched.
+        CREATE TABLE IF NOT EXISTS pruned_domains (
+            domain TEXT PRIMARY KEY,
+            reason TEXT NOT NULL,
+            pruned_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_score_runs_inputs ON score_runs(inputs_hash);
+        CREATE INDEX IF NOT EXISTS idx_companies_merged_into ON companies(merged_into) WHERE merged_into<>'';
+        CREATE INDEX IF NOT EXISTS idx_people_merged_into ON people(merged_into) WHERE merged_into<>'';
+    """),
 ]

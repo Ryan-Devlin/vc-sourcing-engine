@@ -1781,6 +1781,11 @@ def _execute_queued_claude(target: str, *, override_budget: bool = False) -> boo
 async def _claude_queue_worker() -> None:
     recover_claude_review_queue()
     while True:
+        # Everything off means everything: a paused platform spends no Claude
+        # credits. Queued reviews wait and run once automation resumes.
+        if not await asyncio.to_thread(automation_enabled):
+            await asyncio.sleep(30)
+            continue
         queued = await asyncio.to_thread(claim_claude_review)
         if queued:
             completed = await asyncio.to_thread(

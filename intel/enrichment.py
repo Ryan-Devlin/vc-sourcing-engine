@@ -558,6 +558,39 @@ def refresh_interval_days(conn, person_id: str) -> int:
     return int(config["refresh_days_default"])
 
 
+def automatic_basis(conn, person_id: str, *, scheduled: bool = False) -> str:
+    """Why a paid lookup may run for this person without anyone asking, or "".
+
+    Credits are spent automatically in two cases only:
+
+    - the founder's LinkedIn profile is linked from their own startup's
+      website, on the founder's own entry (a structural or JSON-LD link), so
+      the URL is real and is theirs; and
+    - a scheduled refresh of someone the team is tracking (saved, contacted,
+      or reviewed as worth pursuing).
+
+    A profile URL from anywhere else (an import, a talent-monitor guess, a
+    name match) waits for a person to press Enrich.
+    """
+    person = conn.execute("SELECT linkedin_url, status FROM people WHERE person_id=?", (person_id,)).fetchone()
+    if not person or person["status"] != "active" or not person["linkedin_url"]:
+        return ""
+    if scheduled:
+        tracked = conn.execute(f"SELECT 1 FROM people p WHERE p.person_id=? AND ({_INVESTOR_INTEREST})",
+                               (person_id,)).fetchone()
+        return "tracked_by_investor" if tracked else ""
+    roles = list(settings.get(conn, "enrichment")["auto_enqueue_roles"]) or ["founder"]
+    rows = conn.execute(
+        "SELECT x.linkedin_url, c.primary_domain FROM person_extractions x JOIN companies c ON c.company_id=x.company_id "
+        "WHERE x.person_id=? AND c.status='active' AND x.linkedin_association IN ('structural','jsonld') "
+        f"AND x.role IN ({','.join('?' * len(roles))})", (person_id, *roles)).fetchall()
+    own = classify_linkedin(person["linkedin_url"]).canonical_url
+    for row in rows:
+        if own and classify_linkedin(row["linkedin_url"]).canonical_url == own:
+            return f"linkedin_on_company_site:{row['primary_domain']}"
+    return ""
+
+
 def request_enrichment(conn, person_id: str, *, reason: str = "", force: bool = False,
                        provider: PersonEnrichmentProvider | None = None) -> dict[str, Any]:
     """Queue enrichment unless the profile is fresh or the provider is off."""
@@ -567,6 +600,9 @@ def request_enrichment(conn, person_id: str, *, reason: str = "", force: bool = 
     person = entities.get_person(conn, person_id)
     if not person:
         raise ValueError("Person not found")
+    if not reason.startswith("manual:") and not automatic_basis(conn, person_id, scheduled=reason == "scheduled_refresh"):
+        # No reason to spend: nothing is queued and nothing is written.
+        return {"person_id": person_id, "state": "not_requested", "reason": "no_automatic_basis"}
     status = provider.status()
     if not status.enabled:
         _set_state(conn, person_id, provider.name, "provider_disabled", failure_reason=status.reason[:300])
@@ -1060,8 +1096,9 @@ def due_for_refresh(conn, *, provider: str, limit: int = 100) -> list[str]:
         "SELECT p.person_id FROM person_enrichment pe JOIN people p ON p.person_id=pe.person_id "
         "WHERE pe.provider=? AND p.status='active' AND p.linkedin_url<>'' "
         "AND pe.state IN ('successfully_enriched','partially_enriched','stale') AND pe.next_refresh_at<>'' "
-        f"AND pe.next_refresh_at<=? ORDER BY CASE WHEN {_INVESTOR_INTEREST} THEN 0 ELSE 1 END, "
-        "pe.next_refresh_at, p.person_id LIMIT ?", (provider, utc_now(), int(limit)),
+        # Re-buying a profile is only worth it for someone the team is tracking.
+        f"AND pe.next_refresh_at<=? AND ({_INVESTOR_INTEREST}) "
+        "ORDER BY pe.next_refresh_at, p.person_id LIMIT ?", (provider, utc_now(), int(limit)),
     ).fetchall()
     return [r["person_id"] for r in rows]
 

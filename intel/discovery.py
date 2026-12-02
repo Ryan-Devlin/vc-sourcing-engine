@@ -16,7 +16,7 @@ import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
-from . import entities
+from . import entities, retention
 from .normalize import normalize_domain, normalize_url
 from .util import age_days, dumps, eastern_today, new_id, stable_id, utc_now
 
@@ -119,6 +119,13 @@ def ingest_observation(conn, obs: Observation) -> dict[str, Any]:
     domain = obs.normalized_domain()
     key = obs.dedupe_key()
     observation_id = stable_id("obs", key)
+    if domain and retention.domain_pruned(conn, domain):
+        if obs.provenance == "manual" or obs.funding:
+            # A person adding it, or a new funding filing, is a reason to look again.
+            retention.forget_pruned_domain(conn, domain)
+        else:
+            # Deleted by retention: not re-created, re-crawled or re-enriched.
+            return {"observation_id": observation_id, "duplicate": False, "skipped": "pruned_domain"}
     cursor = conn.execute(
         "INSERT INTO discovery_observations(observation_id,provider,external_id,dedupe_key,original_url,domain,"
         "discovered_at,event_at,event_type,raw_ref,payload_json,confidence,status,metadata_json,provenance,created_at) "
@@ -149,6 +156,8 @@ def ingest_observation(conn, obs: Observation) -> dict[str, Any]:
                 fields=obs.company_fields, provenance=obs.provenance,
                 observed_at=obs.discovered_at or now, actor=actor,
             )
+            if obs.provenance == "manual" and not company_created:
+                retention.reinstate(conn, company_id, actor=actor)
         elif domain:
             company_id = entities.resolve_company(conn, domain=domain)
             if company_id:
@@ -246,6 +255,8 @@ def ingest_observations(conn, observations: list[Observation]) -> dict[str, int]
         result = ingest_observation(conn, obs)
         if result.get("duplicate"):
             totals["duplicates"] += 1
+        elif result.get("skipped"):
+            totals["skipped"] = totals.get("skipped", 0) + 1
         elif result.get("error"):
             totals["errors"] += 1
         else:

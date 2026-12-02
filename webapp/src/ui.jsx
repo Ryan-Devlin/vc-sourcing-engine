@@ -11,7 +11,7 @@ export const fmtNum = (value, digits = 0) =>
   value === null || value === undefined || value === "" ? "—" : Number(value).toLocaleString(undefined, { maximumFractionDigits: digits });
 export const pct = (value) => (value === null || value === undefined ? "—" : `${Math.round(Number(value) * 100)}%`);
 export const humanize = (value) => {
-  const text = String(value || "").replaceAll("_", " ").trim();
+  const text = String(value || "").replaceAll("co_founder", "co-founder").replaceAll("_", " ").trim();
   return text ? text[0].toUpperCase() + text.slice(1) : "";
 };
 export const money = (value) => (value ? `$${Number(value).toLocaleString()}` : "—");

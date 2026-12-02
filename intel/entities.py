@@ -299,6 +299,17 @@ def refresh_company_completeness(conn, company_id: str) -> float:
     return completeness
 
 
+def total_raised_from_rounds(funding: list[dict[str, Any]]) -> int | None:
+    """Total of the recorded rounds, counting one history only.
+
+    SEC offering notices and licensed rounds can describe the same financing
+    with different dates and amounts, so licensed rounds win when present.
+    """
+    history = [f for f in funding if f.get("source") == "crunchbase"] or funding
+    amounts = [int(f["amount_usd"]) for f in history if f.get("amount_usd") is not None]
+    return sum(amounts) if amounts else None
+
+
 def get_company(conn, company_id: str) -> dict[str, Any] | None:
     row = conn.execute("SELECT * FROM companies WHERE company_id=?", (company_id,)).fetchone()
     if not row:
@@ -513,6 +524,7 @@ def add_employment(conn, person_id: str, *, organization: str, title: str = "", 
         (employment_id, person_id, organization, title[:300], start_date, end_date, int(is_current),
          description[:2000], source, snapshot_id, verification, now, now),
     )
+    refresh_person_completeness(conn, person_id)
     return employment_id
 
 
@@ -532,6 +544,7 @@ def add_education(conn, person_id: str, *, institution: str, degree: str = "", f
         (education_id, person_id, institution, degree[:200], field_of_study[:200], str(start_year or ""),
          str(end_year or ""), source, snapshot_id, verification, now, now),
     )
+    refresh_person_completeness(conn, person_id)
     return education_id
 
 

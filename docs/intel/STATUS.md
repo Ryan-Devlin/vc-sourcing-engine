@@ -1,29 +1,33 @@
 # Status: what is built, what is pending
 
-Last updated with the initial V2 implementation. Nothing here has been
-deployed or committed; see "Before deploying".
+Last updated 2026-12-02. Committed and pushed on `venture-intelligence-v2`
+(PR #6, open, not merged); nothing here is deployed. See "Before deploying".
 
 ## Verified
 
-- 123 new tests (`tests/test_intel_*.py`) pass on SQLite, including the
-  16-step workflow in `test_intel_legacy_integration.py`, which drives the
-  real `continuous_pipeline.register_domain_event` and
+- All Python suites (`tests/`, `ai-domain-search-engine/tests`,
+  `zone-universe/tests`): 1,197 passed, 24 skipped (opt-in Postgres and live
+  tests). Includes the 16-step workflow in `test_intel_legacy_integration.py`,
+  which drives the real `continuous_pipeline.register_domain_event` and
   `classification_store.upsert_classifications` entry points.
-- Full `tests/` suite: 1000 passed, 3 failed, 10 skipped. The 3 failures
-  (`test_page_smoke.py`, Streamlit pages) fail identically on the untouched
-  baseline; the 3 extra skips are the opt-in Postgres tests.
-- Frontend builds cleanly; existing vitest tests pass; every API route the UI
-  calls returned 200 against a live server on a scratch database.
+- `tests/test_intel_postgres.py` passes locally against `postgres:16` and in CI.
+- Frontend: vitest passes, `npm run build` is clean.
+- UI walk-through (2026-12-02): a headless browser visited all 23 sections
+  plus company, founder and review detail pages as a system admin and as an
+  analyst, on synthetic data. No failed requests or script errors except the
+  Domain intake, Domain crawler and System health pages, which fail locally
+  only because the local crawl databases are empty files (production uses
+  Postgres, where those tables exist). Fixes from that pass are covered by
+  `tests/test_intel_walkthrough_fixes.py`.
 - Legacy stores are provably untouched by the bridges (content hash of
   every legacy table before and after a bridge run).
 
 ## Not verified
 
-- **Postgres path.** `tests/test_intel_postgres.py` (schema isolation,
-  end-to-end crawl→enrich→score→mandate, `SKIP LOCKED` claiming) is written
-  and runs in CI against `postgres:16`, but has not been run locally.
-- **UI in a browser.** Routes were exercised; the screens were not clicked
-  through.
+- **Production data.** Migrations and the first backfill have not been run
+  against a copy of the production database.
+- **UI by a person.** The browser walk-through above was automated, on
+  synthetic data; nobody has used the screens with real deal flow.
 - **Real websites.** The crawler was tested on synthetic HTML and with
   network calls mocked; it has not been pointed at live sites.
 
@@ -86,6 +90,20 @@ migration order are in [`LEGACY_DECOUPLING.md`](LEGACY_DECOUPLING.md).
 
 ## Known limitations
 
+- **Legacy store retention is not yet aligned with the intel rule** (keep
+  what people reviewed, delete the rest). Hard-rejected `classifications`
+  rows are kept in full indefinitely; the pipeline queue's `domains` table,
+  the .AI and zone corpora, `founder_github_events` and
+  `founder_score_snapshots` have no scheduled retention; the cleanup scripts
+  (`leanout_store.py`, `data_maintenance.py`) run only by hand.
+- Intel retention does not see legacy human decisions (`manual_decisions`,
+  `tracked_domains`): a company reviewed only in the legacy screens counts as
+  unreviewed in intel. The legacy record itself is untouched.
+- Claude spend outside the shared legacy cap: the daily digest (5 a day),
+  Form D domain lookups (off by default, 1 a day) and competitive landscape
+  (admin-triggered, uncapped). The cap is counted after each call, not
+  reserved before it, so concurrent web and pipeline calls can overshoot it
+  slightly.
 - Workspace-specific scoring configs can be created and run, but mandate
   composites read the system-default score runs.
 - Blind mode covers the review workflow and review API; the ranking tables
@@ -108,8 +126,8 @@ migration order are in [`LEGACY_DECOUPLING.md`](LEGACY_DECOUPLING.md).
 
 ## Before deploying
 
-1. Review and commit (nothing has been committed or pushed).
+1. CI green on PR #6.
 2. Set `INTEL_SESSION_SECRET` on the web service.
-3. Run `python backup_database.py` once after first use to confirm an `intel` archive is produced.
-4. Decide on a dedicated worker vs `INTEL_WORKER_IN_WEB`.
-5. Watch volume headroom during the first bridge backfill.
+3. Decide on a dedicated worker vs `INTEL_WORKER_IN_WEB`.
+4. Watch volume headroom during the first bridge backfill.
+5. Run `python backup_database.py` once after first use to confirm an `intel` archive is produced.

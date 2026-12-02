@@ -134,6 +134,47 @@ The crawler checks robots.txt for the homepage, sitemap, and redirect targets.
   window); follow-up work uses `coalesce_key` (merged only while still
   waiting, so a change after a run started is never lost).
 
+## Spending credits and keeping data
+
+**Paid founder enrichment** (Apify, off until an account is bought) runs
+automatically only when the founder's LinkedIn profile is linked from their
+own startup's crawled website, on the founder's own entry (a structural or
+JSON-LD link). A profile URL from anywhere else waits for someone to press
+**Enrich**. Scheduled refreshes re-buy a profile only for founders the team is
+tracking (saved, contacted, or evaluated as worth pursuing). An automatic
+request without a reason writes nothing (`enrichment.automatic_basis`).
+
+**Claude (legacy screening).** Every call the classifier pays for is recorded
+in `claude_calls` before the run can fail: the classifier writes its attempt
+report before the immediate calls and again after a batch is submitted, and
+the pipeline records that report even when the run exits with an error. So the
+100-per-24-hours cap and the 7-day retry cooldown always see the spend. Pausing
+automation also pauses the LLM review queue; queued reviews run on resume.
+
+**Retention** (`intel/retention.py`, run by the daily maintenance job):
+
+- Kept indefinitely: any company or founder someone in a workspace evaluated,
+  commented on, saved to a collection, contacted or labelled, plus the
+  founders and companies linked to it.
+- Disqualified early: a company whose website has failed both of its last two
+  crawls and has never loaded (blocked by robots.txt does not count) gets
+  `status='disqualified'`. That takes it off every list and stops crawls,
+  scoring and enrichment. A person's review always wins over this rule.
+- Deleted: disqualified companies after `INTEL_RETAIN_DISQUALIFIED_DAYS`
+  (14); anything else nobody reviewed after `INTEL_RETAIN_UNREVIEWED_DAYS`
+  (90) from when it was first found. Its founders go too unless something
+  kept links to them. Founders found on their own (academic and talent
+  monitoring) have no company and are left alone.
+- A deleted domain is recorded in `pruned_domains`. Automatic sources skip it
+  for `INTEL_PRUNED_DOMAIN_DAYS` (365) so it is not re-created, re-crawled or
+  re-enriched. Adding it manually, or a new funding filing, brings it back.
+- Each company page shows whether it is kept or the date it will be deleted.
+- `INTEL_DELETE_UNREVIEWED=false` turns deletion off (disqualification still
+  applies).
+
+The legacy screening store has its own, older rules; see
+`docs/intel/STATUS.md` for what it keeps.
+
 ## Recompute scores
 
 - One entity: `POST /api/intel/entities/{type}/{id}/recompute`.

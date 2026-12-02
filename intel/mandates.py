@@ -23,7 +23,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
-from .entities import audit
+from .entities import audit, total_raised_from_rounds
 from .scoring import aggregate_team
 from .util import content_hash, dumps, loads, new_id, utc_now
 
@@ -326,12 +326,8 @@ def company_facts(conn, company_id: str, *, team_aggregation: str = "top_plus_de
     licensed = facts.get("crunchbase_funding") or {}
     if raised is None:
         raised = licensed.get("total_raised_usd")
-    if raised is None and funding:
-        # SEC offering notices and licensed rounds can describe the same
-        # financing with different dates/amounts. Use one history for totals.
-        history = [f for f in funding if f["source"] == "crunchbase"] or funding
-        amounts = [int(f["amount_usd"]) for f in history if f["amount_usd"] is not None]
-        raised = sum(amounts) if amounts else None
+    if raised is None:
+        raised = total_raised_from_rounds(funding)
     return {
         "company.sectors": loads(company["sectors_json"], []) or None,
         "company.sector": company["sector"] or None,

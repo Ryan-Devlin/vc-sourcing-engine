@@ -194,6 +194,11 @@ def add_member(conn, workspace_id: str, *, handle: str, display_name: str = "", 
         raise ValueError("Handle required")
     if passcode and len(passcode) < 8:
         raise ValueError("Passcode must be at least 8 characters")
+    existing = conn.execute("SELECT active FROM workspace_members WHERE workspace_id=? AND handle=?",
+                            (workspace_id, handle)).fetchone()
+    if existing:
+        raise ValueError(f"The handle {handle} is already used in this workspace"
+                         + ("" if existing["active"] else " by a removed member") + ". Choose another handle.")
     member_id = new_id("mem")
     conn.execute(
         "INSERT INTO workspace_members(member_id,workspace_id,handle,display_name,email,role,passcode_hash,active,created_at) "

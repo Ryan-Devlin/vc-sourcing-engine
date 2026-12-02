@@ -151,7 +151,7 @@ def test_postgres_apify_dispatch_claims_one_batch(pg_intel, monkeypatch):
     enrichment.set_provider_override(provider)
     for url, name in ((MARA_URL, "Mara Quintel"), (TOBIAS_URL, "Tobias Wrenfield")):
         pid = entities.upsert_person(pg_intel, full_name=name, identifiers={"linkedin": url})[0]
-        enrichment.request_enrichment(pg_intel, pid)
+        enrichment.request_enrichment(pg_intel, pid, reason="manual:test")
     results = jobs.run_pending(pg_intel, queues=["founder_enrichment"])
     assert len(results) == 1 and results[0]["result"]["profiles"] == 2
     assert calls == [[MARA_URL, TOBIAS_URL]]

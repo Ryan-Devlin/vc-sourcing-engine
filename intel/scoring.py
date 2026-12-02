@@ -53,6 +53,8 @@ ENTITY_FOR_KIND = {
     "company_temperature": "company", "data_confidence": "*",
 }
 STATUS_EVALUABLE = {"confirmed_positive", "confirmed_negative"}
+# Homepage words needed before website criteria count as evaluable.
+SUBSTANTIVE_HOMEPAGE_WORDS = 150
 TERMINAL_ENRICHED = {"successfully_enriched", "partially_enriched", "stale"}
 
 DEFAULT_ELITE_INSTITUTIONS = [
@@ -461,7 +463,11 @@ def build_context(conn, entity_type: str, entity_id: str, *, score_kind: str) ->
         funding = conn.execute("SELECT count(*) AS n FROM funding_events WHERE company_id=?", (entity_id,)).fetchone()["n"]
         context["facts"] = {}
         context["availability"] = {
-            "website": int(crawled) > 0 or int(facts.get("word_count", 0) or 0) > 0 or bool(company.get("description")),
+            # Website criteria can only be judged against real site text: a
+            # crawl, or a substantive homepage (the legacy screen's 150-word
+            # bar). A one-line description is not enough to call "no evidence
+            # of differentiation" a confirmed negative.
+            "website": int(crawled) > 0 or int(facts.get("word_count", 0) or 0) >= SUBSTANTIVE_HOMEPAGE_WORDS,
             "registration": bool(domain and domain["registered_at"]),
             "team": int(founders) > 0,
             "funding": int(funding) > 0,

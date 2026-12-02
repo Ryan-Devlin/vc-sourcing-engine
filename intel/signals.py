@@ -138,6 +138,10 @@ REGISTRY: dict[str, SignalDefinition] = {s.signal_type: s for s in [
 ]}
 
 
+def _count(n: int, noun: str) -> str:
+    return f"{n} {noun}{'' if n == 1 else 's'}"
+
+
 def definition(signal_type: str) -> SignalDefinition | None:
     return REGISTRY.get(signal_type)
 
@@ -170,13 +174,20 @@ def upsert_signal(conn, *, entity_type: str, entity_id: str, signal_type: str, c
     created = cursor.rowcount == 1
     if not created:
         # Same event seen again: keep the strongest reading, never weaker,
-        # and the earliest known event date.
+        # and the earliest known event date. The value, wording and source
+        # follow any reading at least as strong, so "1 founder" becomes
+        # "3 founders" as the team is found, and always matches the strength
+        # kept. (Every SET expression reads the row as it was before the update.)
         conn.execute(
-            "UPDATE signals SET strength=CASE WHEN ?>strength THEN ? ELSE strength END, "
+            "UPDATE signals SET value_json=CASE WHEN ?>=strength THEN ? ELSE value_json END, "
+            "explanation=CASE WHEN ?>=strength THEN ? ELSE explanation END, "
+            "source=CASE WHEN ?>=strength AND ?<>'' THEN ? ELSE source END, "
+            "strength=CASE WHEN ?>strength THEN ? ELSE strength END, "
             "confidence=CASE WHEN ?>confidence THEN ? ELSE confidence END, active=1, "
             "event_at=CASE WHEN event_at='' OR (?<>'' AND ?<event_at) THEN ? ELSE event_at END "
             "WHERE signal_id=?",
-            (strength, strength, confidence, confidence, event_at, event_at, event_at, signal_id),
+            (strength, dumps(value or {}), strength, explanation[:500], strength, source, source,
+             strength, strength, confidence, confidence, event_at, event_at, event_at, signal_id),
         )
     for item in evidence or []:
         conn.execute(
@@ -320,7 +331,8 @@ def detect_person_signals(conn, person_id: str) -> dict[str, Any]:
     if publications or patents:
         emit("patents_or_publications", value={"publications": len(publications), "patents": len(patents)},
              strength=min(1.0, 0.25 + 0.1 * len(publications) + 0.25 * len(patents)), confidence=0.8,
-             explanation=f"{len(publications)} publications, {len(patents)} patents")
+             explanation=", ".join(_count(n, noun) for n, noun in ((len(publications), "publication"),
+                                                                    (len(patents), "patent")) if n))
     for honor in achievements:
         if OLYMPIAD.search(honor["title"]):
             emit("olympiad_medal", content_hash_key(honor["title"]), value={"title": honor["title"], "year": honor["year"]},
@@ -399,7 +411,7 @@ def detect_person_signals(conn, person_id: str) -> dict[str, Any]:
         if int(founders["n"]) >= 2:
             emit("formed_founding_team", f"team:{link['company_id']}",
                  value={"company_id": link["company_id"], "founders": int(founders["n"])},
-                 event_at=founders["latest"], confidence=0.7, source="website_crawl",
+                 event_at=founders["latest"], confidence=0.7, source="team_records",
                  explanation=f"{founders['n']} founders listed at {link['name']}")
     deactivated = deactivate_missing(
         conn, "person", person_id,
@@ -521,7 +533,7 @@ def detect_company_signals(conn, company_id: str) -> dict[str, Any]:
                      len(page_kinds) >= 4, bool(funding)])
     if execution:
         emit("execution_evidence", value={"indicators": execution}, strength=min(1.0, execution / 3.0), confidence=0.55,
-             explanation=f"{execution} execution indicators")
+             explanation=_count(execution, "execution indicator"))
 
     # --- temperature events
     if domain:
@@ -541,7 +553,7 @@ def detect_company_signals(conn, company_id: str) -> dict[str, Any]:
     if founders:
         first = min(t["created_at"] for t in founders)
         emit("team_disclosed", event_at=first, value={"founders": len(founders)}, confidence=0.7,
-             explanation=f"{len(founders)} founder(s) identified on site")
+             explanation=f"{_count(len(founders), 'founder')} on record")
     if company["founded_on"] and company["founded_on"][:4].isdigit():
         year = int(company["founded_on"][:4])
         if year >= datetime.now(timezone.utc).year - 1:

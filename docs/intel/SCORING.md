@@ -39,6 +39,14 @@ are recorded but ignored by a criterion unless the config sets
 | `correlated` | Same underlying event already credited to a heavier criterion | 0 | no |
 | `excluded` | Expired (`max_age_days`) or disabled | 0 | no |
 
+Company criteria that require `website` count as evaluable only once there is
+real site text: a deep crawl, or a homepage of at least 150 words (the legacy
+screen's substantive bar). A one-line description alone leaves them `unknown`,
+so "no evidence of differentiation" is never a confirmed negative drawn from a
+single sentence. The headline score does not change (unknowns and negatives
+both earn nothing); coverage and the `provisional` / `insufficient_data` state
+do.
+
 ## Numbers
 
 ```text

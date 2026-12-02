@@ -1,4 +1,4 @@
-# Handoff: venture intelligence platform (state as of 2026-12-01)
+# Handoff: venture intelligence platform (state as of 2026-12-02)
 
 Read this first if you are picking up this repository (human or AI assistant).
 It is written to be self-contained.
@@ -8,11 +8,13 @@ It is written to be self-contained.
 - **Branch:** `venture-intelligence-v2` (pushed). **PR:** #6 on
   `Ryan-Devlin/glasswing-sourcing-private` — open, **not merged**.
 - **`main` auto-deploys to Railway.** Do not merge until the checklist in §8 is done.
-- Locally verified: 1,138 Python tests pass (`tests/`, `ai-domain-search-engine/tests`,
-  `zone-universe/tests`), frontend vitest 7/7, `npm run build` clean.
-- **Not verified:** the Postgres code path of the new layer (tests exist in
-  `tests/test_intel_postgres.py` and run in CI against `postgres:16`; they were
-  not run locally), the UI clicked through in a real browser by a human, and the
+- Locally verified: 1,197 Python tests pass (`tests/`, `ai-domain-search-engine/tests`,
+  `zone-universe/tests`), frontend vitest 11/11, `npm run build` clean, and
+  `tests/test_intel_postgres.py` against a local `postgres:16`. An automated
+  browser walk-through of every page as admin and analyst found no errors
+  outside the local-only crawl pages (see `docs/intel/STATUS.md`).
+- **Not verified:** migrations and the first backfill against a copy of the
+  production database, the UI used by a person on real deal flow, and the
   crawler against live websites.
 
 ## 2. What the product is (and the rules that govern it)

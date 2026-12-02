@@ -270,7 +270,7 @@ export function WeeklyDealFlow() {
           <Loaded state={flow}>
             {(result) => (
               <>
-                <SimpleTable head={["Founder", "Score ↓", "Startup", "Added"]}
+                <SimpleTable head={["Founder", "Score ↓", "Startup", "Found"]}
                   empty={result.release ? "No new startups in this release." : "The first list appears when the worker publishes a Monday release."}
                   rows={result.rows.map((row) => (
                     <tr key={row.company_id}>
@@ -288,7 +288,10 @@ export function WeeklyDealFlow() {
                         <a className="primary-text" href={`#companies/${row.company_id}`}>{row.company_name || row.primary_domain || "Startup profile"}</a>
                         {row.company_name && row.primary_domain && <div className="secondary-text">{row.primary_domain}</div>}
                       </td>
-                      <td title={`First founder identified ${fmtDateTime(row.paired_at)}`}>{fmtDate(row.release_date)}</td>
+                      <td title={`First founder identified ${fmtDateTime(row.paired_at)}`}>
+                        {fmtDate(row.paired_at)}
+                        {week === "all" && <div className="secondary-text">{fmtDate(row.release_date)} list</div>}
+                      </td>
                     </tr>
                   ))} />
                 {result.total > limit && (
@@ -1617,6 +1620,12 @@ function CompanyProfile({ id, member }) {
   return (
     <div className="profile-page">
       <Crumbs to="companies" label="Companies" current={name} />
+      {c.status === "disqualified" && (
+        <Notice tone="warn">
+          Off every list: {c.disqualified_reason === "website_unreachable" ? "its website has not loaded in two attempts" : humanize(c.disqualified_reason)}.
+          {" "}Leave a note or an evaluation to keep it.
+        </Notice>
+      )}
       <section className="profile-hero">
         <Avatar name={name} kind="company" size="large" />
         <div className="profile-identity">
@@ -1671,6 +1680,8 @@ function CompanyProfile({ id, member }) {
                 ["Completeness", pct(c.data_completeness)],
                 ["Provenance", humanize(c.provenance)],
                 ["Last enriched", fmtDate(c.last_enriched_at)],
+                ["Kept", c.retention?.kept ? "Yes, reviewed by your team"
+                  : c.retention?.enabled ? `Deleted ${fmtDate(c.retention.deletes_at)} unless reviewed` : "—"],
               ]} />
             </div>
           </Panel>

@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import io
 import os
+import sqlite3
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -35,6 +36,13 @@ from . import (analytics, curation, db, discovery, enrichment, entities, evaluat
                outreach, pipeline, queries, rdap, scoring, settings, signals, weekly, workspaces)
 from .providers import manual
 from .util import as_bool, dumps
+
+try:
+    from psycopg import IntegrityError as _PostgresIntegrityError
+except ImportError:  # SQLite-only installs
+    _PostgresIntegrityError = sqlite3.IntegrityError
+# A uniqueness or foreign-key violation is the caller's conflict, not a crash.
+INTEGRITY_ERRORS = (sqlite3.IntegrityError, _PostgresIntegrityError)
 
 router = APIRouter(prefix="/api/intel", tags=["intel"])
 MEMBER_COOKIE = "gw_member"
@@ -116,6 +124,8 @@ def _handle(fn: Callable[[], Any]) -> Any:
         raise HTTPException(403, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(400, _message(exc)) from exc
+    except INTEGRITY_ERRORS as exc:
+        raise HTTPException(409, "That conflicts with a record that already exists.") from exc
 
 
 def _message(exc: Exception) -> str:

@@ -13,7 +13,8 @@ import os
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from . import discovery, enrichment, entities, jobs, maintenance, mandates, rdap, scoring, settings, signals, website, weekly
+from . import (discovery, enrichment, entities, jobs, maintenance, mandates, rdap, retention, scoring, settings, signals,
+               website, weekly)
 from .util import as_bool, eastern_today
 
 
@@ -40,7 +41,10 @@ def handle_run_provider(conn, payload: dict, job: dict) -> dict:
 def handle_deep_crawl(conn, payload: dict, job: dict) -> dict:
     result = website.deep_crawl_company(conn, payload["company_id"], reason=payload.get("reason", "threshold"),
                                         priority=float(payload.get("priority", 0)), release_before_fetch=True)
-    if result["status"] in {"skipped", "failed"}:
+    if result["status"] == "failed":
+        disqualified = retention.check_website(conn, payload["company_id"])
+        return {**result, "disqualified": disqualified} if disqualified else result
+    if result["status"] == "skipped":
         return result
     config = settings.get(conn, "enrichment")
     roles = set(config["auto_enqueue_roles"])
@@ -187,7 +191,7 @@ def handle_rdap_lookup(conn, payload: dict, job: dict) -> dict:
 
 @jobs.register("maintenance")
 def handle_maintenance(conn, payload: dict, job: dict) -> dict:
-    return {"pruned": maintenance.prune(conn)}
+    return {"pruned": maintenance.prune(conn), "retention": retention.prune(conn)}
 
 
 @jobs.register("publish_weekly_deal_flow")
@@ -207,6 +211,11 @@ def enqueue_detect(conn, entity_type: str, entity_id: str, *, trigger: str = "in
 
 def detect_and_score(conn, entity_type: str, entity_id: str, *, trigger: str = "incremental",
                      cascade: bool = True) -> dict[str, Any]:
+    table, key = ("people", "person_id") if entity_type == "person" else ("companies", "company_id")
+    row = conn.execute(f"SELECT status FROM {table} WHERE {key}=?", (entity_id,)).fetchone()
+    if not row or row["status"] != "active":
+        # Deleted, merged or disqualified since the job was queued: nothing to score.
+        return {"skipped": "not_active"}
     if entity_type == "person":
         detected = signals.detect_person_signals(conn, entity_id)
     else:
