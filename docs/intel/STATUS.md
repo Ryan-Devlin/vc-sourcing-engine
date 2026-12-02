@@ -90,12 +90,11 @@ migration order are in [`LEGACY_DECOUPLING.md`](LEGACY_DECOUPLING.md).
 
 ## Known limitations
 
-- **Legacy store retention is not yet aligned with the intel rule** (keep
-  what people reviewed, delete the rest). Hard-rejected `classifications`
-  rows are kept in full indefinitely; the pipeline queue's `domains` table,
-  the .AI and zone corpora, `founder_github_events` and
-  `founder_score_snapshots` have no scheduled retention; the cleanup scripts
-  (`leanout_store.py`, `data_maintenance.py`) run only by hand.
+- **Screening-store retention runs report-only** until
+  `LEGACY_RETENTION_APPLY=true` (see OPERATIONS.md). It covers
+  classifications and everything keyed by their domain; it does not yet
+  trim the pipeline queue's `domains` table (kept on purpose as CertStream's
+  dedupe), `founder_github_events` or `founder_score_snapshots`.
 - Intel retention does not see legacy human decisions (`manual_decisions`,
   `tracked_domains`): a company reviewed only in the legacy screens counts as
   unreviewed in intel. The legacy record itself is untouched.

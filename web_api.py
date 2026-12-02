@@ -194,6 +194,29 @@ async def _founder_signals_scheduler():
         except Exception as exc:
             print(f"Founder Signals scheduled collection deferred: {exc}", file=sys.stderr)
 
+async def _legacy_retention_scheduler():
+    """Once per Eastern day, after 3am: screening-store retention.
+
+    Reports what would be deleted (shown in Operations). Deletes only when
+    LEGACY_RETENTION_APPLY=true. Re-running the same day is harmless: the
+    report is recomputed and nothing new is due.
+    """
+    import legacy_retention
+
+    while True:
+        await asyncio.sleep(600)
+        try:
+            if not await asyncio.to_thread(automation_enabled):
+                continue
+            now = datetime.now(ZoneInfo("America/New_York"))
+            last = await asyncio.to_thread(legacy_retention.latest_report) or {}
+            if now.hour < 3 or last.get("eastern_day") == now.date().isoformat():
+                continue
+            await asyncio.to_thread(legacy_retention.run_daily)
+        except Exception as exc:
+            print(f"Screening retention deferred: {exc}", file=sys.stderr)
+
+
 async def _pipeline_window_scheduler():
     """Start the CertStream pipeline at 8am ET and stop it at 8pm ET, daily.
 
@@ -238,6 +261,7 @@ async def lifespan(_app: FastAPI):
         asyncio.create_task(_form_d_worker()),
         asyncio.create_task(_founder_signals_scheduler()),
         asyncio.create_task(_pipeline_window_scheduler()),
+        asyncio.create_task(_legacy_retention_scheduler()),
         # Venture intelligence worker: a no-op unless INTEL_WORKER_IN_WEB=true.
         asyncio.create_task(intel_background_loop(automation_enabled)),
     ]
@@ -2034,6 +2058,28 @@ def admin_activity(
             if str(row.get("created_at") or "") >= cutoff
         ]
     return {"rows": rows}
+
+
+@app.get("/api/retention")
+def retention_status(request: Request):
+    """What each store keeps and deletes; the screening store's latest daily report."""
+    _require_admin(request)
+    import legacy_retention
+    from intel import db as intel_db
+    from intel import retention as intel_retention
+
+    try:
+        with intel_db.session(read_only=True) as conn:
+            intel = {"enabled": intel_retention.enabled(), "due_now": len(intel_retention.due(conn, limit=5000)),
+                     "unreviewed_days": intel_retention.UNREVIEWED_DAYS,
+                     "disqualified_days": intel_retention.DISQUALIFIED_DAYS}
+    except Exception as exc:
+        intel = {"error": f"{type(exc).__name__}: {exc}"[:200]}
+    return {
+        "legacy": legacy_retention.latest_report(),
+        "legacy_mode": "deleting" if legacy_retention.apply_enabled() else "report_only",
+        "intel": intel,
+    }
 
 
 @app.get("/api/health")

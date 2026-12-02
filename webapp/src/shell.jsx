@@ -2,7 +2,7 @@
 // routing, authentication and branding. Pages live in intel.jsx (investor
 // workflows) and legacy.jsx (pipeline and operations).
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Building2, ChevronDown, LogIn, LogOut, Search, Settings2, UserRound } from "lucide-react";
+import { Building2, ChevronDown, LogIn, LogOut, Search, Settings2, Target, UserRound } from "lucide-react";
 import { applyBranding, DEFAULT_BRANDING, monogram } from "./brand";
 import { Avatar, Empty, Field, Loading, Modal, Notice, PageHead, Score, useAction } from "./ui";
 import * as intel from "./intel";
@@ -12,32 +12,34 @@ const { call, setWorkspace, currentWorkspace } = intel;
 
 /* ------------------------------------------------------------------ routes */
 
-// Primary investor workflow, in the pill navigation.
+// The investor workflow: four tabs.
 const PRIMARY = [
-  ["", "Weekly deal flow"],
-  ["prospects", "Prospects"],
-  ["companies", "Companies"],
-  ["founders", "Founders"],
-  ["signals", "Signals"],
-  ["mandates", "Mandates"],
-  ["outreach", "Outreach"],
-  ["collections", "Collections"],
+  ["", "This week"],
+  ["prospects", "Review queue"],
+  ["companies", "Companies & founders"],
+  ["collections", "Tracked"],
 ];
-// Operations, kept out of the main navigation.
-const MORE = [
-  ["Intelligence operations", [["operations", "Operations overview"], ["analytics", "Analytics"], ["sources", "Sources & jobs"]]],
-  ["Discovery pipeline", [
-    ["screening", "Screening deal flow"], ["certstream", "CertStream monitor"], ["funnel", "Funnel attrition"],
-    ["intake", "Domain intake"], ["crawler", "Domain crawler"], ["formd", "SEC Form D"],
-    ["talent", "Talent monitor"], ["claude", "LLM review queue"], ["landscape", "Competitive landscape"],
-    ["health", "System health"],
-  ]],
+// Sections that share one tab bar; a group opens on its first tab. Admin
+// groups are the three entries in the More menu.
+const GROUPS = [
+  { id: "companies", tabs: [["companies", "Companies"], ["founders", "Founders"]] },
+  { id: "collections", tabs: [["collections", "Collections"], ["outreach", "Outreach"], ["alerts", "Watched founders"]] },
+  { id: "operations", label: "Operations", admin: true,
+    tabs: [["operations", "Overview"], ["sources", "Sources & jobs"], ["signals", "Signals"], ["health", "System health"],
+      ["retention", "Data retention"]] },
+  { id: "analytics", label: "Analytics", admin: true, tabs: [["analytics", "Sourcing"], ["funnel", "Pipeline funnel"]] },
+  { id: "screening", label: "Pipeline monitors", admin: true,
+    tabs: [["screening", "Screening"], ["certstream", "CertStream"], ["intake", "Domain intake"], ["crawler", "Domain crawler"],
+      ["formd", "SEC Form D"], ["talent", "Talent monitor"], ["claude", "LLM review queue"], ["landscape", "Competitive landscape"]] },
 ];
+const groupOf = (section) => GROUPS.find((g) => g.tabs.some(([id]) => id === section));
 // Old hashes keep working.
-const ALIASES = { home: "screening", csv: "intake", domains: "crawler", intel: "", overview: "", research: "sources", feed: "" };
+const ALIASES = { home: "screening", csv: "intake", domains: "crawler", intel: "", overview: "", research: "sources", feed: "",
+  tracked: "collections", monitors: "screening" };
 const INTEL_ROUTES = new Set(["", "prospects", "companies", "founders", "signals", "mandates", "outreach", "collections",
-  "analytics", "sources", "settings", "search"]);
-const OPERATIONS_ROUTES = new Set(MORE.flatMap(([, links]) => links.map(([id]) => id)));
+  "alerts", "analytics", "sources", "settings", "search"]);
+// Signals sits with Operations for admins but stays readable by members.
+const OPERATIONS_ROUTES = new Set(GROUPS.filter((g) => g.admin).flatMap((g) => g.tabs.map(([id]) => id)).filter((id) => id !== "signals"));
 const PIPELINE_ROUTES = new Set(["certstream", "health"]);
 
 function parseRoute(hash) {
@@ -167,26 +169,31 @@ function GlobalSearch({ enabled }) {
 function MoreMenu({ section }) {
   const [open, setOpen] = useState(false);
   const ref = useOutsideClose(open, setOpen);
-  const active = MORE.some(([, items]) => items.some(([id]) => id === section));
+  const current = groupOf(section)?.id;
+  const admin = GROUPS.filter((g) => g.admin);
   return (
     <div className="menu" ref={ref}>
-      <button type="button" className={`button${active ? " outline" : ""}`} aria-expanded={open} aria-haspopup="menu" onClick={() => setOpen((v) => !v)}>
+      <button type="button" className={`button${admin.some((g) => g.id === current) ? " outline" : ""}`} aria-expanded={open} aria-haspopup="menu" onClick={() => setOpen((v) => !v)}>
         More <ChevronDown size={15} />
       </button>
       {open && (
         <div className="menu-panel" role="menu">
-          {MORE.map(([group, items], i) => (
-            <React.Fragment key={group}>
-              {i > 0 && <div className="menu-divider" />}
-              <div className="menu-label">{group}</div>
-              {items.map(([id, text]) => (
-                <a key={id} href={`#${id}`} role="menuitem" className={section === id ? "active" : ""} onClick={() => setOpen(false)}>{text}</a>
-              ))}
-            </React.Fragment>
+          {admin.map((g) => (
+            <a key={g.id} href={`#${g.tabs[0][0]}`} role="menuitem" className={current === g.id ? "active" : ""} onClick={() => setOpen(false)}>{g.label}</a>
           ))}
         </div>
       )}
     </div>
+  );
+}
+
+function GroupTabs({ group, section }) {
+  return (
+    <nav className="tabs" aria-label={group.label || "Views"}>
+      {group.tabs.map(([id, text]) => (
+        <a key={id} href={`#${id}`} className={`tab${id === section ? " active" : ""}`} aria-current={id === section ? "page" : undefined}>{text}</a>
+      ))}
+    </nav>
   );
 }
 
@@ -230,6 +237,7 @@ function UserMenu({ session, admin, onAdminLogin, onChanged }) {
               </button>
             ))}</>}
           <div className="menu-divider" />
+          <a href="#mandates" onClick={() => setOpen(false)}><Target size={15} /> Investment mandates</a>
           <a href="#settings" onClick={() => setOpen(false)}><Settings2 size={15} /> Workspace settings</a>
           {!admin && member.via === "member" && <button type="button" onClick={() => { setOpen(false); onAdminLogin(); }}><UserRound size={15} /> System admin login</button>}
           <button type="button" onClick={signOut}><LogOut size={15} /> Sign out</button>
@@ -383,6 +391,9 @@ export default function App() {
   const { section, parts } = route;
   const canSeeOperations = admin || Boolean(member?.system_admin);
   const operationsPage = OPERATIONS_ROUTES.has(section);
+  // Detail pages (a company, a founder) have no tab bar.
+  const group = parts[1] ? null : groupOf(section);
+  const primary = groupOf(section)?.id ?? section;
   const requestLogin = () => setAdminModal(true);
 
   let page;
@@ -408,8 +419,10 @@ export default function App() {
       mandates: () => (a ? <intel.MandateEditor id={a} member={member} /> : <intel.MandateList member={member} />),
       outreach: () => <intel.OutreachList />,
       collections: () => <intel.Collections />,
+      alerts: () => <intel.FounderAlerts />,
       operations: () => <intel.Overview />,
       analytics: () => <intel.Analytics />,
+      retention: () => <intel.Retention />,
       sources: () => <intel.Research member={member} />,
       settings: () => <intel.Settings member={member} workspace={workspace} onChanged={refresh} />,
       search: () => <SearchResults q={a || ""} />,
@@ -444,12 +457,13 @@ export default function App() {
       <nav className="top-nav" aria-label="Sections">
         <div className="top-nav-inner">
           {PRIMARY.map(([id, text]) => (
-            <a key={id || "overview"} href={`#${id}`} className={`nav-pill${section === id ? " active" : ""}`} aria-current={section === id ? "page" : undefined}>{text}</a>
+            <a key={id || "overview"} href={`#${id}`} className={`nav-pill${primary === id ? " active" : ""}`} aria-current={primary === id ? "page" : undefined}>{text}</a>
           ))}
           {workspace?.settings?.blind_review && <><span className="nav-spacer" /><span className="badge warn" title="Scores stay hidden in reviews until you submit">Blind review on</span></>}
         </div>
       </nav>
       <main className="content">
+        {group && (!group.admin || canSeeOperations) && <GroupTabs group={group} section={section} />}
         {canSeeOperations && PIPELINE_ROUTES.has(section) && <legacy.GlobalWorkerControls />}
         <ErrorBoundary resetKey={location.hash}>{page}</ErrorBoundary>
       </main>

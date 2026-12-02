@@ -4,10 +4,11 @@ from pathlib import Path
 def test_react_app_has_every_primary_page_and_no_streamlit_dependency():
     shell = Path("webapp/src/shell.jsx").read_text(encoding="utf-8")
     source = Path("webapp/src/legacy.jsx").read_text(encoding="utf-8")
-    # Pipeline pages are reached from the shell's "More" menu.
+    # Pipeline pages are tabs under "Pipeline monitors" in the shell's "More" menu.
     for label in (
-        "Screening deal flow",
-        "CertStream monitor",
+        "Pipeline monitors",
+        '["screening", "Screening"]',
+        '["certstream", "CertStream"]',
         "SEC Form D",
         "Domain intake",
         "Domain crawler",

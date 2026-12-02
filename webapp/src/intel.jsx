@@ -1399,6 +1399,12 @@ function ActionsPanel({ entityType, entityId, data, onChanged, member }) {
             ? <button type="button" className="button small" disabled={action.busy || !canDo(member, "run_jobs")} onClick={crawl}>Deep crawl website</button>
             : <button type="button" className="button small" disabled={action.busy || !canDo(member, "run_jobs")} onClick={enrich}>Enrich profile</button>}
           <a className="button small" href={`#${reviewPath(entityType, entityId)}`}>{data.my_evaluation ? "Edit evaluation" : "Open review"}</a>
+          {entityType === "company" && member?.system_admin && data.primary_domain && (
+            <a className="button small" href="#landscape"
+              onClick={() => { try { sessionStorage.setItem("landscape_prefill", `https://${data.primary_domain}`); } catch { /* prefill is optional */ } }}>
+              Competitor workbook
+            </a>
+          )}
         </div>
         <div className="filter-row">
           <select className="select grow" aria-label="Collection" value={collection} onChange={(e) => setCollection(e.target.value)}>
@@ -2163,38 +2169,106 @@ function Review({ entityType, entityId }) {
 
 const SIGNAL_CATEGORIES = ["founder_quality", "founder_temperature", "company_quality", "company_temperature", "observation"];
 
+function WatchedFounderAlerts() {
+  const alerts = useIntel("/api/intel/founder-alerts");
+  return (
+    <Panel title="Watched founder alerts" subtitle="Founding and stealth evidence detected in the last 90 days for people in your workspace’s collections.">
+      <Loaded state={alerts}>
+        {(data) => <SimpleTable head={["Person", "Evidence", "Detected"]} empty="Add a researcher or founder to a collection to watch for new activity."
+          rows={(data.rows || []).map((a) => (
+            <tr key={a.alert_id}>
+              <td><a className="primary-text" href={`#founders/${a.person_id}`}>{a.full_name}</a></td>
+              <td>
+                {a.event_type === "company_founder_link" ? (
+                  <>Founder linked to <a href={`#companies/${a.company_id}`}>{a.company_name || a.company_domain}</a></>
+                ) : (
+                  <>{a.event_type === "declared_stealth" ? "Reported in stealth by a public roster" :
+                    a.event_type === "entered_stealth" ? "Newly reported stealth activity" : "Newly reported founder role"}
+                  {(a.detail.organization || a.detail.evidence) &&
+                    <div className="secondary-text">{a.detail.organization || a.detail.evidence}</div>}</>
+                )}
+              </td>
+              <td>{fmtDate(a.detected_at)}</td>
+            </tr>
+          ))} />}
+      </Loaded>
+    </Panel>
+  );
+}
+
+export function FounderAlerts() {
+  return (
+    <>
+      <PageHead eyebrow="Tracked" title="Watched founders"
+        description="New founding and stealth evidence for people in your collections. Add someone to a collection from their profile to watch them." />
+      <WatchedFounderAlerts />
+    </>
+  );
+}
+
+export function Retention() {
+  const r = useIntel("/api/retention");
+  return (
+    <>
+      <PageHead eyebrow="Operations" title="Data retention"
+        description="Startups someone on your team reviewed, noted, saved, contacted or labelled are kept. Everything else is deleted after its waiting period and marked as already checked, so it is never screened or sent to Claude again." />
+      <Loaded state={r}>
+        {(data) => {
+          const legacy = data.legacy;
+          const intelStore = data.intel || {};
+          const deleting = data.legacy_mode === "deleting";
+          return (
+            <>
+              <Panel title="Screening store" subtitle={legacy
+                ? `Daily report from ${fmtDateTime(legacy.generated_at)}. Rejects go after ${legacy.rules.reject_days} days, anything else unreviewed after ${legacy.rules.unreviewed_days}.`
+                : "The first daily report runs after 3am Eastern."}
+                actions={<Badge tone={deleting ? "warn" : "info"}>{deleting ? "Deleting" : "Report only"}</Badge>}>
+                <div className="panel-body stacked">
+                  {!deleting && <Notice tone="info">Nothing is deleted yet. Deletion starts only when LEGACY_RETENTION_APPLY=true is set on the web service.</Notice>}
+                  {legacy && (
+                    <>
+                      <KV rows={[
+                        ["Screened companies", fmtNum(legacy.classifications)],
+                        ["Kept (reviewed or tracked)", fmtNum(legacy.kept_domains)],
+                        [deleting ? "Still due" : "Would be deleted now", fmtNum(legacy.due_rows)],
+                        ["Space those rows use", `${fmtNum(legacy.due_payload_mb)} MB of text`],
+                        ["Claude verdicts among them", fmtNum(legacy.claude_verdicts_among_due)],
+                        ...(legacy.deleted ? [["Deleted in the last run", fmtNum(legacy.deleted.domains)]] : []),
+                      ]} />
+                      <SimpleTable head={["Bucket", "Rows due"]} empty="Nothing is due."
+                        rows={Object.entries(legacy.due_by_bucket || {}).map(([bucket, counts]) => (
+                          <tr key={bucket}><td>{humanize(bucket)}</td><td>{fmtNum(counts.rows)}</td></tr>
+                        ))} />
+                    </>
+                  )}
+                </div>
+              </Panel>
+              <Panel title="Intelligence store" subtitle={intelStore.error ? intelStore.error
+                : `Disqualified startups go after ${intelStore.disqualified_days} days, unreviewed ones after ${intelStore.unreviewed_days}.`}
+                actions={<Badge tone={intelStore.enabled ? "warn" : "info"}>{intelStore.enabled ? "Deleting" : "Off"}</Badge>}>
+                <div className="panel-body">
+                  <KV rows={[["Due at the next daily run", fmtNum(intelStore.due_now)]]} />
+                </div>
+              </Panel>
+            </>
+          );
+        }}
+      </Loaded>
+    </>
+  );
+}
+
 export function SignalsFeed() {
   const [entityType, setEntityType] = useState("all");
   const [category, setCategory] = useState("");
   const s = useIntel(`/api/intel/signals?entity_type=${entityType === "all" ? "" : entityType}&category=${category}&limit=200`);
-  const alerts = useIntel("/api/intel/founder-alerts");
   const label = useSignalLabels();
   const rows = s.data?.rows || [];
   return (
     <>
       <PageHead eyebrow="Monitor" title="Signals"
         description="Evidence of founder quality, momentum and company activity as it is detected. Each signal links to the profile it belongs to." />
-      <Panel title="Watched founder alerts" subtitle="Founding and stealth evidence detected in the last 90 days for people in your workspace’s collections.">
-        <Loaded state={alerts}>
-          {(data) => <SimpleTable head={["Person", "Evidence", "Detected"]} empty="Add a researcher or founder to a collection to watch for new activity."
-            rows={(data.rows || []).map((a) => (
-              <tr key={a.alert_id}>
-                <td><a className="primary-text" href={`#founders/${a.person_id}`}>{a.full_name}</a></td>
-                <td>
-                  {a.event_type === "company_founder_link" ? (
-                    <>Founder linked to <a href={`#companies/${a.company_id}`}>{a.company_name || a.company_domain}</a></>
-                  ) : (
-                    <>{a.event_type === "declared_stealth" ? "Reported in stealth by a public roster" :
-                      a.event_type === "entered_stealth" ? "Newly reported stealth activity" : "Newly reported founder role"}
-                    {(a.detail.organization || a.detail.evidence) &&
-                      <div className="secondary-text">{a.detail.organization || a.detail.evidence}</div>}</>
-                  )}
-                </td>
-                <td>{fmtDate(a.detected_at)}</td>
-              </tr>
-            ))} />}
-        </Loaded>
-      </Panel>
+      <WatchedFounderAlerts />
       <div className="card-toolbar">
         <div className="group">
           <Segmented options={[["all", "All"], ["company", "Companies", Building2], ["person", "Founders", UserRound]]} value={entityType} onChange={setEntityType} />

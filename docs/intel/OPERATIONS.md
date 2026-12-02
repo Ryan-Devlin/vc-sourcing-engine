@@ -84,9 +84,15 @@ or worker start, not at web boot.
 
 ## Running and inspecting the pipeline
 
-**Weekly deal flow** is the signed-in landing page. Source, crawl, scoring,
-and enrichment jobs continue in the background. System administrators can
-open the pipeline and source dashboards from **More**.
+**Navigation.** Four tabs: **This week** (the weekly list, the signed-in
+landing page), **Review queue**, **Companies & founders**, and **Tracked**
+(collections, outreach and watched founders). Mandates and workspace settings
+are in the user menu. System administrators get three more pages from
+**More**: **Operations** (overview, sources & jobs, signals, system health,
+data retention), **Analytics** (sourcing, pipeline funnel) and **Pipeline
+monitors** (screening, CertStream, domain intake and crawler, SEC Form D,
+talent monitor, LLM review queue, competitive landscape). A company page has a
+**Competitor workbook** button for admins. Old links keep working.
 
 The worker publishes each Monday at or after midnight America/New_York.
 On its first run it starts from the week of the oldest waiting founder, so
@@ -172,8 +178,23 @@ automation also pauses the LLM review queue; queued reviews run on resume.
 - `INTEL_DELETE_UNREVIEWED=false` turns deletion off (disqualification still
   applies).
 
-The legacy screening store has its own, older rules; see
-`docs/intel/STATUS.md` for what it keeps.
+**Screening-store retention** (`legacy_retention.py`, run once per Eastern
+day after 3am by the web service) applies the same rule to the legacy store:
+
+- Kept: human or portfolio labels, tracked companies, manual overrides, and
+  domains whose Claude review is queued or running.
+- Deleted, leaving an `automated_exclusions` tombstone so no crawler screens
+  the domain again and Claude is never paid for it twice: machine rejects 45
+  days after first screening (after the 14- and 30-day revisits), everything
+  else unreviewed after 90. The classification, run membership, movement
+  log, Claude verdict and review-queue row, machine training labels, .AI and
+  zone page text and orphan HTML go; the queue row stays as `discarded` so
+  CertStream never re-queues it.
+- **Report only until `LEGACY_RETENTION_APPLY=true`** is set on the web
+  service. At most `LEGACY_RETENTION_DAILY_LIMIT` (10,000) domains are
+  deleted a day, in batches of 500, so the write-ahead log stays small.
+- The report is under **More → Operations → Data retention**. From a shell:
+  `python legacy_retention.py` (report) or `python legacy_retention.py --apply`.
 
 ## Recompute scores
 
