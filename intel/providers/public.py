@@ -353,7 +353,7 @@ class UniversityPageProvider(ApprovedRosterProvider):
         if not response.ok or self._university_host(page_url) != self._university_host(url):
             raise RuntimeError(f"University page unavailable (HTTP {response.status})")
         cards = BeautifulSoup(response.text, "html.parser").select(cfg["card"], limit=100)
-        fingerprint = content_hash([str(card) for card in cards])
+        fingerprint = content_hash([cfg, page_url, [str(card) for card in cards]])
         pages = state.get("pages", {})
         previous = pages.get(url, {})
         offset = int(previous.get("offset", 0)) if previous.get("hash") == fingerprint else 0

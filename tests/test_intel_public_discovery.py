@@ -98,10 +98,11 @@ def test_roster_links_named_founders_and_only_flags_disclosed_stealth(intel_conn
 
 def test_university_pages_read_structural_venture_cards_and_cache_unchanged_pages(intel_conn, monkeypatch):
     url = "https://venture.synthetic.edu/cohort"
-    monkeypatch.setenv("INTEL_UNIVERSITY_VENTURE_PAGES", json.dumps([{
+    config = {
         "url": url, "card": "article", "name": "h2", "website": ".site",
         "description": ".summary", "founder": ".founder",
-    }]))
+    }
+    monkeypatch.setenv("INTEL_UNIVERSITY_VENTURE_PAGES", json.dumps([config]))
     provider = public.UniversityPageProvider(_Fetcher({url: """
       <a href="https://sponsor-example.net">Sponsor</a>
       <article>
@@ -124,6 +125,9 @@ def test_university_pages_read_structural_venture_cards_and_cache_unchanged_page
     assert row["company"]["primary_domain"] == "synthetic-orchard.ai"
     provider.fetcher.routes[url] += '<footer><a href="https://new-sponsor.example.net">New sponsor</a></footer>'
     assert provider.fetch(watermark, 30)[0] == []
+    monkeypatch.setenv("INTEL_UNIVERSITY_VENTURE_PAGES", json.dumps([{**config, "description": "h2"}]))
+    changed, _ = provider.fetch(watermark, 30)
+    assert changed[0].company_fields["description"] == "Orchard Synthetic"
 
 
 def test_default_university_sources_rotate_after_failure_and_scope_nyu_company_links(monkeypatch):
