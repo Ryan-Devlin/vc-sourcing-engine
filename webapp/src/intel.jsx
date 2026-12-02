@@ -11,7 +11,7 @@ import {
 import { DEFAULT_BRANDING, monogram } from "./brand";
 import {
   Avatar, Badge, Eligibility, Empty, Field, KV, Loading, Modal, Notice, PageHead, Pager, Panel, RoleTag, Score, ScoreBar,
-  Segmented, Stat, Tabs, Toast, download, fmtDate, fmtNum, humanize, money, pct, relativeDate, useAction,
+  Segmented, Stat, Tabs, Toast, download, fmtDate, fmtDateTime, fmtNum, humanize, money, pct, relativeDate, useAction,
 } from "./ui";
 import "./pages-intel.css";
 
@@ -113,7 +113,7 @@ const go = (sub) => {
 /* ---------------------------------------------------------------- helpers */
 
 const has = (v) => v !== null && v !== undefined && v !== "";
-const fmtStamp = (v) => (v ? String(v).slice(0, 16).replace("T", " ") : "—");
+const fmtStamp = fmtDateTime;
 const usd = (v) => `$${Number(v || 0).toFixed(2)}`;
 const stop = (e) => e.stopPropagation();
 const EXT = { target: "_blank", rel: "noreferrer" };
@@ -242,6 +242,66 @@ function Crumbs({ to, label, current }) {
 }
 
 /* --------------------------------------------------------------- overview */
+
+export function WeeklyDealFlow() {
+  const [week, setWeek] = useState("");
+  const [offset, setOffset] = useState(0);
+  const limit = 50;
+  const selection = week === "all" ? "&all_weeks=true" : week ? `&week=${encodeURIComponent(week)}` : "";
+  const flow = useIntel(`/api/intel/weekly-deal-flow?limit=${limit}&offset=${offset}${selection}`);
+  const data = flow.data;
+  const title = week === "all" ? "All published startups" : data?.release ? `Monday, ${fmtDate(data.release.release_date)}` : "New startups";
+  return (
+    <>
+      <PageHead title="Weekly deal flow" description="New startups and their strongest founder, published each Monday and ranked highest score first."
+        actions={data?.weeks?.length > 0 && (
+          <Field label="Release">
+            <select className="select" value={week} onChange={(e) => { setWeek(e.target.value); setOffset(0); }}>
+              <option value="">Latest Monday</option>
+              <option value="all">All published startups</option>
+              {data.weeks.slice(1).map((item) => <option key={item.release_date} value={item.release_date}>{fmtDate(item.release_date)}</option>)}
+            </select>
+          </Field>
+        )} />
+      <Panel title={title} subtitle={data?.release && `${fmtNum(data.total)} ${data.total === 1 ? "startup" : "startups"}`}>
+        {flow.loading ? <Loading lines={6} /> : flow.error ? (
+          <div className="panel-body"><Notice tone="error">{flow.error}</Notice></div>
+        ) : (
+          <Loaded state={flow}>
+            {(result) => (
+              <>
+                <SimpleTable head={["Founder", "Score ↓", "Startup", "Added"]}
+                  empty={result.release ? "No new startups in this release." : "The first list appears when the worker publishes a Monday release."}
+                  rows={result.rows.map((row) => (
+                    <tr key={row.company_id}>
+                      <td>
+                        {row.full_name
+                          ? <a className="primary-text" href={`#founders/${row.person_id}`}>{row.full_name}</a>
+                          : <span className="secondary-text">Founder not identified</span>}
+                        <div className="secondary-text">
+                          {row.title || humanize(row.relationship_type)}
+                          {row.founders > 1 && ` · +${row.founders - 1} co-founder${row.founders > 2 ? "s" : ""}`}
+                        </div>
+                      </td>
+                      <td><Score value={row.score} title={`Founder quality ${fmtNum(row.founder_score)} · Company quality ${fmtNum(row.company_score)}`} /></td>
+                      <td>
+                        <a className="primary-text" href={`#companies/${row.company_id}`}>{row.company_name || row.primary_domain || "Startup profile"}</a>
+                        {row.company_name && row.primary_domain && <div className="secondary-text">{row.primary_domain}</div>}
+                      </td>
+                      <td title={`First founder identified ${fmtDateTime(row.paired_at)}`}>{fmtDate(row.release_date)}</td>
+                    </tr>
+                  ))} />
+                {result.total > limit && (
+                  <Pager offset={offset} limit={limit} total={result.total} onChange={setOffset} loading={flow.loading} />
+                )}
+              </>
+            )}
+          </Loaded>
+        )}
+      </Panel>
+    </>
+  );
+}
 
 export function Overview() {
   const o = useIntel("/api/intel/overview");
@@ -3407,7 +3467,7 @@ export function Settings({ member, workspace, onChanged }) {
             {(data) => (
               <SimpleTable head={["When", "Actor", "Action", "Entity"]} rows={(data.rows || []).map((a) => (
                 <tr key={a.audit_id}>
-                  <td>{String(a.created_at || "").slice(0, 19).replace("T", " ")}</td><td>{a.actor}</td><td>{humanize(a.action)}</td>
+                  <td>{fmtDateTime(a.created_at)}</td><td>{a.actor}</td><td>{humanize(a.action)}</td>
                   <td>{a.entity_type} <span className="secondary-text mono">{a.entity_id}</span></td>
                 </tr>
               ))} />

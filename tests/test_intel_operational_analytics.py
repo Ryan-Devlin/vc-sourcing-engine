@@ -85,6 +85,15 @@ def test_spend_report_preserves_reported_estimated_and_unpriced_usage(intel_conn
     assert rows["crunchbase"]["unpriced_units"] == 1 and rows["crunchbase"]["estimated_usd"] is None
 
 
+def test_unconfigured_apify_is_hidden_from_spend_and_provider_lists(intel_conn, monkeypatch):
+    monkeypatch.setattr(analytics, "_legacy_claude_usage", lambda since: (0, 0))
+    providers = [row["provider"] for row in analytics.spend_report(intel_conn)["rows"]]
+    assert "apify" not in providers and "crunchbase" in providers
+    assert [p["name"] for p in enrichment.provider_statuses()] == ["mock", "disabled"]
+    monkeypatch.setenv("INTEL_ENRICHMENT_PROVIDER", "apify")
+    assert "apify" in [p["name"] for p in enrichment.provider_statuses()]
+
+
 def test_claude_daily_limit_blocks_new_requests_and_keeps_cache_available(intel_conn, monkeypatch):
     monkeypatch.setenv("INTEL_LLM_DAILY_CALL_LIMIT", "1")
 

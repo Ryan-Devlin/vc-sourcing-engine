@@ -101,7 +101,7 @@ The company profile shows offering size and amount reported sold separately.
 These are filing disclosures. Round stage and institutional funding status
 require separate evidence. Domain resolution reuses an existing CIK match.
 Optional paid lookups require `FORM_D_PAID_DOMAIN_LOOKUP=true` and an
-Anthropic key, with one batch of up to ten screened issuers per UTC day.
+Anthropic key, with one batch of up to ten screened issuers per Eastern day.
 
 ### Licensed Crunchbase funding history
 
@@ -110,7 +110,7 @@ Set `CRUNCHBASE_API_KEY`, `INTEL_CRUNCHBASE_ENABLED=true` and
 platform. The key's plan must support organization search and the
 `raised_funding_rounds` card. Confirm the licence permits your intended use.
 
-The worker checks up to five due domains per UTC day with a 30-day refresh
+The worker checks up to five due domains per Eastern day with a 30-day refresh
 interval. A fresh match uses an exact website lookup and the organization
 card. An already matched organization needs only the card lookup. Ambiguous
 matches are skipped. The integration keeps a compact history of up to 100
@@ -240,7 +240,7 @@ details mode without email collection. Other actors can override the input
 template and dotted-path output mapping. The worker pools due jobs by
 canonical profile URL and polls each actor run once per interval. It reserves
 the estimated cost at submission, sets a per-run charge cap, and replaces
-the estimate with the reported charge after completion. The UTC monthly
+the estimate with the reported charge after completion. The Eastern-calendar monthly
 limit defaults to $50 and covers Sourcing's recorded runs. Set it to zero
 to pause paid submissions.
 

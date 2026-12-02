@@ -10,6 +10,7 @@ import time
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from typing import Any
 
 from classification_store import connect_store
@@ -321,7 +322,8 @@ def _resolve_and_queue_domains(conn) -> int:
     reservation = conn.execute(
         "INSERT INTO form_d_state(key,value,updated_at) VALUES ('last_paid_lookup_day',?,?) "
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at "
-        "WHERE form_d_state.value<>excluded.value", (now[:10], now),
+        "WHERE form_d_state.value<>excluded.value",
+        (datetime.now(ZoneInfo("America/New_York")).date().isoformat(), now),
     ).rowcount
     conn.commit()
     if not reservation:

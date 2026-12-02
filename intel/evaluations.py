@@ -23,7 +23,7 @@ import copy
 from typing import Any
 
 from . import entities, scoring, signals
-from .util import dumps, loads, new_id, utc_now
+from .util import dumps, eastern_today, loads, new_id, utc_now
 from .workspaces import get_workspace
 
 RATING_SCALE = (1, 2, 3, 4, 5)
@@ -318,7 +318,7 @@ def review_queue(conn, workspace_id: str, member_id: str, *, entity_type: str = 
     explore_n = int(round(limit * exploration_share))
     top = ids[: limit - explore_n]
     rest = ids[limit - explore_n:]
-    random.Random(seed or f"{member_id}:{utc_now()[:10]}").shuffle(rest)
+    random.Random(seed or f"{member_id}:{eastern_today()}").shuffle(rest)
     picked = [{"entity_type": entity_type, "entity_id": i, "queue": "ranked"} for i in top]
     picked += [{"entity_type": entity_type, "entity_id": i, "queue": "exploration"} for i in rest[:explore_n]]
     return picked

@@ -10,14 +10,15 @@ idempotency key, so a retried job never double-enqueues downstream work.
 from __future__ import annotations
 
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from . import discovery, enrichment, entities, jobs, maintenance, mandates, rdap, scoring, settings, signals, website
-from .util import as_bool, utc_now
+from . import discovery, enrichment, entities, jobs, maintenance, mandates, rdap, scoring, settings, signals, website, weekly
+from .util import as_bool, eastern_today
 
 
 def _hour_key() -> str:
+    # Hour keys stay UTC: an Eastern clock repeats an hour each November.
     return datetime.now(timezone.utc).strftime("%Y%m%d%H")
 
 
@@ -130,7 +131,7 @@ def handle_schedule_deep_crawls(conn, payload: dict, job: dict) -> dict:
         # The website_crawls row is written by the crawl itself when it runs.
         jobs.enqueue(conn, "deep_crawl", "deep_crawl",
                      {"company_id": item["company_id"], "reason": item["reason"], "priority": item["priority"]},
-                     idempotency_key=f"crawl:{item['company_id']}:{utc_now()[:10]}",
+                     idempotency_key=f"crawl:{item['company_id']}:{eastern_today()}",
                      priority=50 if item["reason"] == "threshold" else 120)
     return {"queued": len(candidates), "exploration": sum(1 for c in candidates if c["reason"] == "exploration")}
 
@@ -189,6 +190,11 @@ def handle_maintenance(conn, payload: dict, job: dict) -> dict:
     return {"pruned": maintenance.prune(conn)}
 
 
+@jobs.register("publish_weekly_deal_flow")
+def handle_publish_weekly_deal_flow(conn, payload: dict, job: dict) -> dict:
+    return weekly.publish(conn, date.fromisoformat(payload["release_date"]))
+
+
 # --------------------------------------------------------------- operations
 
 def enqueue_detect(conn, entity_type: str, entity_id: str, *, trigger: str = "incremental") -> str:
@@ -236,7 +242,7 @@ def sweep_dirty(conn, *, limit: int = 500) -> dict[str, Any]:
 def tick(conn) -> dict[str, Any]:
     """Enqueue periodic work. Idempotency keys make repeated ticks harmless."""
     hour = _hour_key()
-    day = utc_now()[:10]
+    day = eastern_today()
     queued = []
     disabled = {r["provider"] for r in conn.execute("SELECT provider FROM provider_state WHERE enabled=0")}
     current_hour = int(datetime.now(timezone.utc).timestamp() // 3600)
@@ -263,6 +269,14 @@ def tick(conn) -> dict[str, Any]:
                                idempotency_key=f"rdap:{hour}"))
     queued.append(jobs.enqueue(conn, "maintenance", "maintenance", {}, idempotency_key=f"maintenance:{day}",
                                priority=300))
+    release = weekly.due_release(conn)
+    if release is not None:
+        published_on = release.isoformat()
+        # Coalesce rather than "once ever": a release whose job died must be
+        # retried on a later tick, or every following week would stall behind
+        # it. Publishing is itself idempotent per release date.
+        queued.append(jobs.enqueue(conn, "score_calculation", "publish_weekly_deal_flow", {"release_date": published_on},
+                                   coalesce_key=f"weekly_deal_flow:{published_on}", priority=140))
     conn.commit()
     return {"enqueued": len(queued)}
 
@@ -275,5 +289,5 @@ def add_and_process_company(conn, domain: str, *, actor: str, crawl: bool = True
     company_id = result.get("company_id") or entities.resolve_company(conn, domain=domain)
     if crawl and company_id:
         jobs.enqueue(conn, "deep_crawl", "deep_crawl", {"company_id": company_id, "reason": "manual"},
-                     idempotency_key=f"crawl:{company_id}:{utc_now()[:10]}", priority=10)
+                     idempotency_key=f"crawl:{company_id}:{eastern_today()}", priority=10)
     return {**result, "company_id": company_id}

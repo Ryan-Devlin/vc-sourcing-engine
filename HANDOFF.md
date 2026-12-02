@@ -87,6 +87,14 @@ Hard constraints the owner set — keep honouring them:
   `coalesce_key` = "merge only while still queued" (follow-up work such as
   re-detecting a person's signals). Using an idempotency key for follow-ups drops
   real work — this bug was found and fixed once.
+- **Time zones:** store timestamps in UTC (`utc_now()`), but every calendar
+  boundary (daily quotas, monthly budgets, once-a-day job keys, weekly
+  releases) and every date shown in the UI is America/New_York. Use
+  `intel/util.py` (`eastern_today`, `eastern_day_start`, `eastern_month_start`)
+  and `webapp/src/domain.js` (`formatEasternDate`, `formatEasternDateTime`,
+  `easternDaysAgo`); never `utc_now()[:10]` or a bare `toLocaleString()`.
+  Hourly job keys stay UTC (an Eastern clock repeats an hour in November), and
+  stored dedupe keys built from event dates are left as they are.
 - **Pipeline extension sets use a leading dot**: `{".ai", ".com"}`.
 - **Resolution rules:** companies by identifier → registrable domain (following
   redirects); people by strong identifier → name **plus** same company. Never merge
@@ -157,10 +165,15 @@ Full list with defaults: `.env.example` and `docs/intel/OPERATIONS.md`.
    `training_data.py`, `diligence_logic.py` still encode one firm's thesis and
    wording. Direction: keep deterministic universal facts in screening, move
    thesis judgement into workspace mandates, and have LLM review take the active
-   mandate as input. Multi-session; start by inventorying thesis-specific rules in
-   `filter.py` (`route_company`, scoring caps) and the review prompt.
-2. **Founder enrichment.** Choose an Apify LinkedIn actor, confirm data-use
-   rights, set `APIFY_*`, validate the output mapping (stays in
+   mandate as input. Multi-session. The inventory and safe migration sequence are
+   complete in `docs/intel/LEGACY_DECOUPLING.md`. The immutable, hash-verified
+   context is implemented in `intel/screening_context.py` and `claude_batch.py`
+   can persist it across the async Batch API boundary. Next, wire a neutral
+   fact-only prompt/schema to that context before changing live routing.
+2. **Founder enrichment.** Off: no Apify account has been bought for this
+   project, so do not set `APIFY_*` or assume a key exists. Only if the owner
+   buys one: choose an Apify LinkedIn actor, confirm data-use rights, set
+   `APIFY_*`, validate the output mapping (stays in
    `manual_review_required` until `APIFY_MAPPING_VALIDATED=true`). See
    `docs/intel/PROVIDERS.md`. Also port Founder Signals' OpenAlex lookup into a
    `PersonEnrichmentProvider`.

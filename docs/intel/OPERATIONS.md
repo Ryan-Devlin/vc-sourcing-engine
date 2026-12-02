@@ -51,12 +51,12 @@ TEST_DATABASE_URL=postgresql://… .venv/bin/python -m pytest tests/test_intel_p
 | `INTEL_RETAIN_*_DAYS` | 14/90/30/400/30 | Retention for jobs, dead jobs, provider runs, usage, failed LLM calls |
 | `INTEL_SCORE_FRESHNESS_STEP` | 5 | Points a time-only score change must move before it is recorded |
 | `INTEL_ENRICHMENT_PROVIDER` | unset → disabled | `apify` or `mock` |
-| `APIFY_*` | see PROVIDERS.md | Apify adapter with a $50 UTC monthly budget and up to ten scheduled refreshes per day by default |
-| `INTEL_LLM_ENABLED`, `INTEL_LLM_MODEL`, `INTEL_LLM_DAILY_CALL_LIMIT` | false / `claude-opus-5-5` / 20 | Optional Claude tasks and their UTC daily request cap |
+| `APIFY_*` | unset (no Apify account) | Optional Apify adapter, unused unless an account is bought. See PROVIDERS.md. Once configured, it has a $50 monthly budget (Eastern calendar month) and up to ten scheduled refreshes per day by default |
+| `INTEL_LLM_ENABLED`, `INTEL_LLM_MODEL`, `INTEL_LLM_DAILY_CALL_LIMIT` | false / `claude-opus-5-5` / 20 | Optional Claude tasks and their daily request cap (Eastern day) |
 | `INTEL_UNIVERSITY_PAGES_ENABLED`, `INTEL_UNIVERSITY_VENTURE_PAGES` | true / MIT and NYU rosters | Rotate across up to four official university venture pages |
 | `INTEL_ACCELERATOR_SOURCES`, `INTEL_UNIVERSITY_SOURCES`, `INTEL_CROSSREF_TOPICS` | unset | Enable approved accelerator or university CSV rosters and topic-based Crossref discovery |
 | `CRUNCHBASE_API_KEY`, `INTEL_CRUNCHBASE_ENABLED`, `INTEL_CRUNCHBASE_DOMAINS` | unset / false / unset | Enable licensed funding history for an explicit shortlist |
-| `INTEL_CRUNCHBASE_DAILY_COMPANY_LIMIT` | 5 | UTC daily company cap, configurable from 0 to 5 |
+| `INTEL_CRUNCHBASE_DAILY_COMPANY_LIMIT` | 5 | Daily company cap (Eastern day), configurable from 0 to 5 |
 | `INTEL_RESEARCH_PROVIDER` | unset | Reserved for licensed research adapters |
 
 ## Deployment (Railway)
@@ -83,6 +83,25 @@ or worker start, not at web boot.
    use to confirm an `intel` archive appears.
 
 ## Running and inspecting the pipeline
+
+**Weekly deal flow** is the signed-in landing page. Source, crawl, scoring,
+and enrichment jobs continue in the background. System administrators can
+open the pipeline and source dashboards from **More**.
+
+The worker publishes each Monday at or after midnight America/New_York.
+On its first run it starts from the week of the oldest waiting founder, so
+startups found before the worker first ran still appear in their own week.
+It processes missed releases in order, one per scheduler tick, and retries a
+release whose job failed on the next tick. Each release lists the startups
+whose first current founder or co-founder was identified that week
+(including existing relationships newly identified as founders), **one row
+per startup, ever**. Each row shows one founder: the highest founder-quality
+score; when nobody is scored, the CEO, then a founder over a co-founder. A
+co-founder found in a later week joins the existing row and does not re-list
+the startup. The order is the mean of the shown founder's and the company's
+quality scores captured at publication; startups with no usable score appear
+at the bottom. Publishing uses existing evidence and makes no external API
+calls.
 
 **Analytics** reports provider usage across the installation. Reported Apify
 charges and outstanding estimates appear separately. Claude tasks show token

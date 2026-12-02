@@ -332,7 +332,9 @@ def spend_report(conn, *, days: int = 30) -> dict[str, Any]:
                  "unpriced_units": row["calls"] - (row["priced"] or 0), "repeat_units": row["calls"] - row["targets"],
                  "tracked_units": row["calls"], "daily_limit": llm.daily_call_limit(),
                  "configured": legacy["configured"] and as_bool(os.getenv("INTEL_LLM_ENABLED", "false"))}
-    return {"days": days, "rows": [tracked["apify"], legacy, intel_llm, tracked["crunchbase"]]}
+    # Apify is an optional paid add-on. Show it only once it is set up or has usage on record.
+    apify_rows = [tracked["apify"]] if tracked["apify"]["configured"] or tracked["apify"]["calls"] else []
+    return {"days": days, "rows": [*apify_rows, legacy, intel_llm, tracked["crunchbase"]]}
 
 
 def enrichment_cost_per_qualified(conn, workspace_id: str, days: int = 90) -> dict[str, Any]:

@@ -1531,7 +1531,7 @@ def funnel_breakdown(day: str = ""):
 
     return {
         "run_id": run_id,
-        "day": day or datetime.now(timezone.utc).date().isoformat(),
+        "day": day or datetime.now(ZoneInfo("America/New_York")).date().isoformat(),
         "sources": sources,
         # Two chains. `funnel` stays the screening chain so anything still
         # reading that key keeps working; `intake` is the feed chain beside it.

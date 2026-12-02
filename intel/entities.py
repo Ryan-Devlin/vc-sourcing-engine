@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
+from . import weekly
 from .normalize import classify_linkedin, normalize_domain, normalize_person_name
 from .util import dumps, loads, new_id, stable_id, utc_now
 
@@ -465,6 +466,8 @@ def link_person_company(conn, *, company_id: str, person_id: str, relationship_t
             (rel_id, company_id, person_id, relationship_type, title[:300], int(is_current), start_date, end_date,
              dumps(new_evidence[:20]), source_url, float(confidence), verification, now, now, now),
         )
+        if is_current and relationship_type in FOUNDER_TYPES:
+            weekly.record_pair(conn, rel_id, now)
         refresh_company_completeness(conn, company_id)
         return rel_id
     existing = dict(existing)
@@ -487,6 +490,10 @@ def link_person_company(conn, *, company_id: str, person_id: str, relationship_t
         (keep_type, keep_title[:300], keep_conf, dumps(merged_evidence[-20:]), verification, int(is_current),
          end_date, end_date, now, now, existing["rel_id"]),
     )
+    if is_current and keep_type in FOUNDER_TYPES and (
+        existing["relationship_type"] not in FOUNDER_TYPES or not existing["is_current"]
+    ):
+        weekly.record_pair(conn, existing["rel_id"], now)
     return existing["rel_id"]
 
 

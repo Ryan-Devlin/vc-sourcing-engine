@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
@@ -15,7 +15,7 @@ from uuid import UUID
 from ..discovery import Observation, env_ready, register_provider
 from ..enrichment import record_usage
 from ..normalize import normalize_domain, normalize_host
-from ..util import age_days, as_bool, content_hash, dumps, loads
+from ..util import age_days, as_bool, content_hash, dumps, eastern_today, loads
 
 API = "https://api.crunchbase.com/v4/data"
 MAX_BODY = 1_000_000
@@ -142,7 +142,7 @@ class CrunchbaseProvider:
         cursor = int(state.get("cursor", 0)) % len(cfg)
         keys = {domain: content_hash(domain)[:20] for domain in cfg}
         checked = {key: value for key, value in (state.get("checked") or {}).items() if key in keys.values()}
-        today = datetime.now(timezone.utc).date().isoformat()
+        today = eastern_today()
         taken = 0
         observations = []
         for step in range(len(cfg)):

@@ -69,13 +69,14 @@ Still firm-specific: the **legacy screening pipeline** (`filter.py`,
 firm's thesis and wording. The intel layer labels its output as a legacy
 screening opinion and does not use it in universal scores, but making that
 pipeline configurable per workspace (moving its thesis into mandates) is
-separate work.
+separate work. The complete policy inventory, dependency graph and safe
+migration order are in [`LEGACY_DECOUPLING.md`](LEGACY_DECOUPLING.md).
 
 ## Pending integrations (need credentials, licences or decisions)
 
 | Item | What's needed |
 |---|---|
-| Apify LinkedIn enrichment | Choose an actor, confirm data-use rights, set `APIFY_*`, validate the output mapping (PROVIDERS.md) |
+| Apify LinkedIn enrichment | Off; no Apify account purchased. If one is bought: choose an actor, confirm data-use rights, set `APIFY_*`, validate the output mapping (PROVIDERS.md) |
 | Crunchbase / licensed company data | Licence + key; implement `CrunchbaseProvider.fetch` |
 | Accelerator / university directories | Approved source list; implement `fetch` |
 | OpenAlex / ORCID enrichment for people | Founder Signals already queries OpenAlex; port into a `PersonEnrichmentProvider` |

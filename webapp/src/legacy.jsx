@@ -12,7 +12,9 @@ import {
   Bot, Download, FileSpreadsheet, Globe2, MailCheck, Pause, Play, RefreshCw,
   RotateCcw, Search, Upload, Users, XCircle,
 } from "lucide-react";
-import { addedAtValue, daysAgoLabel, dealAgeLabel, formatCount as fmt } from "./domain";
+import {
+  addedAtValue, daysAgoLabel, dealAgeLabel, formatCount as fmt, formatEasternDate, formatEasternDateTime,
+} from "./domain";
 import {
   Badge, Empty, Field, KV, Loading, Modal, Notice, PageHead, Pager, Panel,
   Score, Segmented, Stat, Tabs, Toast, humanize,
@@ -174,7 +176,7 @@ function durationLabel(seconds) {
   if (value < 172800) return `${(value / 3600).toFixed(1)}h`;
   return `${(value / 86400).toFixed(1)}d`;
 }
-const localTime = (value) => (value ? new Date(value).toLocaleString() : "—");
+const localTime = formatEasternDateTime;
 
 /* ------------------------------------------------------------------ API */
 
@@ -1861,7 +1863,7 @@ function SearchCorpusPage({ kind }) {
           {m.snapshot_error && (
             <ErrorBox>
               Daily snapshot failed: {m.snapshot_error}
-              {m.last_snapshot_attempt_at ? ` · attempted ${new Date(m.last_snapshot_attempt_at).toLocaleString()}` : ""}
+              {m.last_snapshot_attempt_at ? ` · attempted ${formatEasternDateTime(m.last_snapshot_attempt_at)}` : ""}
             </ErrorBox>
           )}
           <Panel title="Zone snapshots" subtitle="New domains found by diffing each day’s zone file against the last.">
@@ -1874,7 +1876,7 @@ function SearchCorpusPage({ kind }) {
                     : zone.is_today
                       ? `+${fmt(zone.new_domains)} new today (vs ${fmt(zone.unchanged_domains)} already known)`
                       : `Last snapshot +${fmt(zone.new_domains)}`}
-                  {zone.snapshot_at && <span className="secondary-text"> · {new Date(zone.snapshot_at).toLocaleString()}</span>}
+                  {zone.snapshot_at && <span className="secondary-text"> · {formatEasternDateTime(zone.snapshot_at)}</span>}
                 </>,
               ])} />
             </div>
@@ -1885,7 +1887,7 @@ function SearchCorpusPage({ kind }) {
         <Notice tone={crawlerStale ? "" : "info"}>
           <strong>Intake crawler: {crawlerStale ? "needs restart" : words(m.crawler_status || "unknown")}</strong>
           {" · "}{fmt(m.processed)} processed in total
-          {m.updated_at ? ` · last worker update ${new Date(m.updated_at).toLocaleString()}` : ""}
+          {m.updated_at ? ` · last worker update ${formatEasternDateTime(m.updated_at)}` : ""}
           {crawlerStale && " · No heartbeat received for two minutes."}
           {m.last_error && <div>Last error: {m.last_error}</div>}
         </Notice>
@@ -2635,7 +2637,7 @@ function FounderProfile({ candidateId, onClose, onChanged }) {
                 <div className="signal-item" key={signal.signal_id}>
                   <div className="signal-top">
                     <span className="signal-title">{humanize(signal.signal_type)}</span>
-                    <span className="secondary-text">{new Date(signal.event_at).toLocaleDateString()}</span>
+                    <span className="secondary-text">{formatEasternDate(signal.event_at)}</span>
                   </div>
                   <div className="signal-copy">{signal.explanation}</div>
                   <div className="meta-row">{signal.evidence}</div>

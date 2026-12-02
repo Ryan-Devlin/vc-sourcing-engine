@@ -2,12 +2,11 @@
 // one product. Styles live in theme.css.
 import React, { useEffect, useState } from "react";
 import { X } from "lucide-react";
+import { easternDaysAgo, formatEasternDate, formatEasternDateTime } from "./domain";
 
-export const fmtDate = (value) => {
-  if (!value) return "—";
-  const d = new Date(String(value).length === 10 ? `${value}T00:00:00Z` : value);
-  return Number.isNaN(d.getTime()) ? String(value).slice(0, 10) : d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
-};
+// Dates and times are always shown in Eastern time (see domain.js).
+export const fmtDate = formatEasternDate;
+export const fmtDateTime = formatEasternDateTime;
 export const fmtNum = (value, digits = 0) =>
   value === null || value === undefined || value === "" ? "—" : Number(value).toLocaleString(undefined, { maximumFractionDigits: digits });
 export const pct = (value) => (value === null || value === undefined ? "—" : `${Math.round(Number(value) * 100)}%`);
@@ -18,8 +17,8 @@ export const humanize = (value) => {
 export const money = (value) => (value ? `$${Number(value).toLocaleString()}` : "—");
 export function relativeDate(value) {
   if (!value) return "";
-  const days = Math.round((Date.now() - new Date(value).getTime()) / 86400000);
-  if (Number.isNaN(days)) return "";
+  const days = easternDaysAgo(value);
+  if (days === null) return "";
   if (days <= 0) return "today";
   if (days === 1) return "yesterday";
   if (days < 30) return `${days}d ago`;

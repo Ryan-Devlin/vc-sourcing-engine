@@ -14,7 +14,7 @@ const { call, setWorkspace, currentWorkspace } = intel;
 
 // Primary investor workflow, in the pill navigation.
 const PRIMARY = [
-  ["", "Overview"],
+  ["", "Weekly deal flow"],
   ["prospects", "Prospects"],
   ["companies", "Companies"],
   ["founders", "Founders"],
@@ -25,7 +25,7 @@ const PRIMARY = [
 ];
 // Operations, kept out of the main navigation.
 const MORE = [
-  ["Intelligence", [["analytics", "Analytics"], ["sources", "Sources & jobs"], ["settings", "Workspace settings"]]],
+  ["Intelligence operations", [["operations", "Operations overview"], ["analytics", "Analytics"], ["sources", "Sources & jobs"]]],
   ["Discovery pipeline", [
     ["screening", "Screening deal flow"], ["certstream", "CertStream monitor"], ["funnel", "Funnel attrition"],
     ["intake", "Domain intake"], ["crawler", "Domain crawler"], ["formd", "SEC Form D"],
@@ -37,6 +37,7 @@ const MORE = [
 const ALIASES = { home: "screening", csv: "intake", domains: "crawler", intel: "", overview: "", research: "sources", feed: "" };
 const INTEL_ROUTES = new Set(["", "prospects", "companies", "founders", "signals", "mandates", "outreach", "collections",
   "analytics", "sources", "settings", "search"]);
+const OPERATIONS_ROUTES = new Set(MORE.flatMap(([, links]) => links.map(([id]) => id)));
 const PIPELINE_ROUTES = new Set(["certstream", "health"]);
 
 function parseRoute(hash) {
@@ -69,6 +70,7 @@ function useJson(path, deps = []) {
   const [state, set] = useState({ data: null, loading: true, error: "" });
   const [tick, setTick] = useState(0);
   useEffect(() => {
+    if (!path) return undefined;
     let live = true;
     set((s) => ({ ...s, loading: true }));
     call(path)
@@ -192,7 +194,7 @@ function UserMenu({ session, admin, onAdminLogin, onChanged }) {
   const [open, setOpen] = useState(false);
   const ref = useOutsideClose(open, setOpen);
   const member = session?.member;
-  const workspaces = useJson(member?.system_admin ? "/api/intel/workspaces" : "/api/healthz", [member?.member_id]);
+  const workspaces = useJson(member?.system_admin ? "/api/intel/workspaces" : null, [member?.member_id]);
   if (!session?.authenticated) {
     return (
       <button type="button" className="button primary" onClick={() => navigate("signin")}>
@@ -379,17 +381,26 @@ export default function App() {
   const member = session.data?.member;
   const workspace = session.data?.workspace;
   const { section, parts } = route;
+  const canSeeOperations = admin || Boolean(member?.system_admin);
+  const operationsPage = OPERATIONS_ROUTES.has(section);
   const requestLogin = () => setAdminModal(true);
 
   let page;
   if (section === "signin") {
     page = <SignInPage branding={branding} onSignedIn={refresh} onAdminLogin={requestLogin} />;
-  } else if (INTEL_ROUTES.has(section) && !authed) {
+  } else if ((INTEL_ROUTES.has(section) || operationsPage) && !authed) {
     page = session.loading && !session.data ? <Loading /> : <SignInPage branding={branding} onSignedIn={refresh} onAdminLogin={requestLogin} />;
+  } else if (operationsPage && !canSeeOperations) {
+    page = (
+      <Empty title="Operations access">
+        <p>Analytics, sources and the pipeline pages are for system administrators.</p>
+        <a className="link-button" href="#">Back to weekly deal flow</a>
+      </Empty>
+    );
   } else {
     const [, a, b] = parts;
     page = {
-      "": () => <intel.Overview />,
+      "": () => <intel.WeeklyDealFlow />,
       prospects: () => (a && b ? <intel.ReviewView entityType={a} entityId={b} /> : <intel.Prospects />),
       companies: () => (a ? <intel.CompanyDetail id={a} member={member} /> : <intel.Companies />),
       founders: () => (a ? <intel.PersonDetail id={a} member={member} /> : <intel.Founders />),
@@ -397,6 +408,7 @@ export default function App() {
       mandates: () => (a ? <intel.MandateEditor id={a} member={member} /> : <intel.MandateList member={member} />),
       outreach: () => <intel.OutreachList />,
       collections: () => <intel.Collections />,
+      operations: () => <intel.Overview />,
       analytics: () => <intel.Analytics />,
       sources: () => <intel.Research member={member} />,
       settings: () => <intel.Settings member={member} workspace={workspace} onChanged={refresh} />,
@@ -411,19 +423,20 @@ export default function App() {
       claude: () => <legacy.ClaudeQueuePage />,
       landscape: () => <legacy.CompetitiveLandscapePage />,
       health: () => <legacy.HealthPage />,
-    }[section]?.() ?? <Empty title="Page not found"><a className="link-button" href="#">Back to overview</a></Empty>;
+    }[section]?.() ?? <Empty title="Page not found"><a className="link-button" href="#">Back to weekly deal flow</a></Empty>;
   }
 
   return (
     <legacy.AdminContext.Provider value={{ admin, requestLogin }}>
+      {/* Mounted on every page: it only polls for admins, and a page change must not reset what it has seen. */}
       <legacy.ClaudeNotifier />
       <header className="site-header">
         <div className="site-header-inner">
           <Brand branding={branding} />
           <GlobalSearch enabled={authed} />
           <div className="site-header-actions">
-            <ApiStatus />
-            <MoreMenu section={section} />
+            {canSeeOperations && operationsPage && <ApiStatus />}
+            {canSeeOperations && <MoreMenu section={section} />}
             <UserMenu session={session.data} admin={admin} onAdminLogin={requestLogin} onChanged={refresh} />
           </div>
         </div>
@@ -437,7 +450,7 @@ export default function App() {
         </div>
       </nav>
       <main className="content">
-        {PIPELINE_ROUTES.has(section) && <legacy.GlobalWorkerControls />}
+        {canSeeOperations && PIPELINE_ROUTES.has(section) && <legacy.GlobalWorkerControls />}
         <ErrorBoundary resetKey={location.hash}>{page}</ErrorBoundary>
       </main>
       {adminModal && <AdminLoginModal onClose={() => setAdminModal(false)} onDone={() => { setAdminModal(false); setAdmin(true); refresh(); }} />}

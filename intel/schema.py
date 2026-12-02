@@ -795,4 +795,36 @@ MIGRATIONS: list[tuple[int, str, str]] = [
             WHERE state IN ('successfully_enriched', 'partially_enriched', 'stale') AND next_refresh_at<>'';
         CREATE INDEX IF NOT EXISTS idx_outreach_records_person ON outreach_records(person_id);
     """),
+    (4, "weekly startup releases", """
+        CREATE TABLE IF NOT EXISTS weekly_deal_flow_weeks (
+            release_date TEXT PRIMARY KEY,
+            starts_at TEXT NOT NULL,
+            ends_at TEXT NOT NULL,
+            published_at TEXT NOT NULL
+        );
+        -- When each founder relationship was first seen; consumed by a release.
+        CREATE TABLE IF NOT EXISTS weekly_deal_flow_pairs (
+            rel_id TEXT PRIMARY KEY,
+            paired_at TEXT NOT NULL,
+            release_date TEXT NOT NULL DEFAULT ''
+        );
+        -- One row per startup, ever: the release it first appeared in, with
+        -- the founder shown for it and the scores frozen at publication.
+        CREATE TABLE IF NOT EXISTS weekly_deal_flow_startups (
+            company_id TEXT PRIMARY KEY,
+            release_date TEXT NOT NULL,
+            person_id TEXT NOT NULL DEFAULT '',
+            founders INTEGER NOT NULL DEFAULT 1,
+            paired_at TEXT NOT NULL,
+            score DOUBLE PRECISION,
+            founder_score DOUBLE PRECISION,
+            company_score DOUBLE PRECISION
+        );
+        CREATE INDEX IF NOT EXISTS idx_weekly_deal_flow_pending
+            ON weekly_deal_flow_pairs(paired_at) WHERE release_date='';
+        CREATE INDEX IF NOT EXISTS idx_weekly_deal_flow_release
+            ON weekly_deal_flow_startups(release_date, score DESC, company_id);
+        CREATE INDEX IF NOT EXISTS idx_company_people_founder_created
+            ON company_people(created_at) WHERE relationship_type IN ('founder', 'co_founder') AND is_current=1;
+    """),
 ]

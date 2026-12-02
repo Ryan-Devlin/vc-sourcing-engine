@@ -33,7 +33,8 @@ from typing import Any, Protocol
 
 from . import entities, settings
 from .normalize import classify_linkedin
-from .util import age_days, as_bool, content_hash, dumps, loads, new_id, parse_time, stable_id, utc_now
+from .util import (age_days, as_bool, content_hash, dumps, eastern_day_start, eastern_month_start, loads, new_id,
+                   parse_time, stable_id, utc_now)
 
 STATES = (
     "not_requested", "queued", "running", "partially_enriched", "successfully_enriched",
@@ -451,9 +452,8 @@ def usage_window(conn, provider: str, since: str) -> dict[str, float]:
 
 
 def budget_check(conn, provider: PersonEnrichmentProvider, count: int, *, include_concurrency: bool = True) -> tuple[bool, str]:
-    now = datetime.now(timezone.utc)
-    day_start = now.strftime("%Y-%m-%dT00:00:00")
-    month_start = now.strftime("%Y-%m-01T00:00:00")
+    day_start = eastern_day_start()
+    month_start = eastern_month_start()
     daily_limit = getattr(provider, "daily_limit", None)
     if daily_limit is not None:
         used = usage_window(conn, provider.name, day_start)["units"]
@@ -1068,10 +1068,13 @@ def due_for_refresh(conn, *, provider: str, limit: int = 100) -> list[str]:
 
 def provider_statuses() -> list[dict[str, Any]]:
     result = []
-    for provider in (ApifyLinkedInProvider(), MockEnrichmentProvider(), DisabledProvider()):
+    active = active_provider()
+    apify = ApifyLinkedInProvider()
+    # Apify is an optional paid add-on; list it only when it is selected or partly configured.
+    listed = [apify] if active.name == apify.name or apify.token or apify.enabled_flag else []
+    for provider in (*listed, MockEnrichmentProvider(), DisabledProvider()):
         status = provider.status()
         result.append({"name": status.name, "enabled": status.enabled, "reason": status.reason, **status.details})
-    active = active_provider()
     for item in result:
         item["active"] = item["name"] == active.name
     return result

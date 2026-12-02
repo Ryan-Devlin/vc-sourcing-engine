@@ -276,7 +276,7 @@ def test_full_workflow_from_certstream_to_versioned_training_label(legacy_stores
     label = evaluations.training_export(conn, alpha["workspace_id"])[0]
     assert label["blind"] and label["first_verdict"] == "worth_outreach"
     assert label["mandate_version_id"] == f"{enterprise['mandate_id']}:v1"
-    assert label["score_snapshot_at_first_rating"]["company_quality"]["config_id"] == "company_quality:standard:v1"
+    assert label["score_snapshot_at_first_rating"]["company_quality"]["config_id"] == "company_quality:standard:v2"
     assert {o["label_type"] for o in label["outcomes"]} == {"investor_interest"}
 
     # 15. A later founder snapshot produces a new career signal.

@@ -15,7 +15,7 @@ from intel_synthetic import FakeFetcher, days_ago
 def test_migrations_are_idempotent_and_versioned(intel_conn):
     assert db.migrate(intel_conn) == []  # already applied by the fixture
     versions = [r["version"] for r in intel_conn.execute("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions == [1, 2, 3]
+    assert versions == [1, 2, 3, 4]
     tables = {r["name"] for r in intel_conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     for table in ("companies", "people", "company_people", "discovery_observations", "signals", "score_runs",
                   "mandates", "mandate_versions", "investor_evaluations", "jobs", "audit_log"):

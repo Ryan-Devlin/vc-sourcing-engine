@@ -43,7 +43,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
-from . import ENGINE_VERSION
+from . import ENGINE_VERSION, market_fit
 from .signals import REGISTRY
 from .util import age_days, clamp, content_hash, dumps, freshness, loads, new_id, parse_time, utc_now
 
@@ -181,7 +181,7 @@ def _standard_founder_temperature() -> dict[str, Any]:
     }
 
 
-def _standard_company_quality() -> dict[str, Any]:
+def _standard_company_quality_v1() -> dict[str, Any]:
     return {
         "score_kind": "company_quality", "name": "standard", "version": 1,
         "description": "Initial company-quality defaults. Not validated predictive weights.",
@@ -207,6 +207,18 @@ def _standard_company_quality() -> dict[str, Any]:
              "signal_types": ["business_model_clarity"], "requires": ["website"]},
         ],
     }
+
+
+def _standard_company_quality() -> dict[str, Any]:
+    """v2 adds founder-market fit: about 9% of the total (10 of 110 points)."""
+    definition = _standard_company_quality_v1()
+    definition["version"] = 2
+    definition["description"] = ("Initial company-quality defaults plus founder-market fit (10 of 110 points). "
+                                 "Not validated predictive weights.")
+    definition["criteria"].append(
+        {"id": "founder_market_fit", "label": "Founder-market fit", "weight": 10, "type": "market_fit",
+         "requires": ["team", "founder_background", "company_focus"]})
+    return definition
 
 
 def _standard_company_temperature() -> dict[str, Any]:
@@ -242,7 +254,7 @@ def _standard_company_temperature() -> dict[str, Any]:
 BUILTIN_CONFIGS = [
     (_standard_founder_quality, True), (_legacy_founder_quality, False),
     (_standard_founder_temperature, True), (_legacy_founder_temperature, False),
-    (_standard_company_quality, True), (_standard_company_temperature, True),
+    (_standard_company_quality, True), (_standard_company_quality_v1, False), (_standard_company_temperature, True),
 ]
 
 
@@ -254,17 +266,25 @@ def ensure_default_configs(conn) -> None:
     for factory, is_default in BUILTIN_CONFIGS:
         definition = factory()
         config_id = config_id_for(definition)
-        conn.execute(
+        installed = conn.execute(
             "INSERT INTO scoring_configs(config_id,score_kind,name,version,definition_json,is_default,note,created_by,"
             "created_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(config_id) DO NOTHING",
             (config_id, definition["score_kind"], definition["name"], definition["version"], dumps(definition),
              0, "builtin", "system", utc_now()),
-        )
+        ).rowcount == 1
         if is_default:
-            has_default = conn.execute(
-                "SELECT 1 FROM scoring_configs WHERE score_kind=? AND is_default=1", (definition["score_kind"],)
-            ).fetchone()
-            if not has_default:
+            current = conn.execute(
+                "SELECT config_id, name, version, created_by FROM scoring_configs WHERE score_kind=? AND is_default=1",
+                (definition["score_kind"],)).fetchone()
+            # A newly installed builtin version takes over from the older
+            # builtin default of the same name, once. Choosing another
+            # default afterwards (including the old version) is respected.
+            superseded = bool(installed and current and current["created_by"] == "system"
+                              and current["name"] == definition["name"]
+                              and int(current["version"]) < int(definition["version"]))
+            if superseded:
+                conn.execute("UPDATE scoring_configs SET is_default=0 WHERE config_id=?", (current["config_id"],))
+            if not current or superseded:
                 conn.execute("UPDATE scoring_configs SET is_default=1 WHERE config_id=?", (config_id,))
 
 
@@ -318,6 +338,8 @@ def validate_definition(definition: dict[str, Any]) -> None:
         elif ctype == "team_score":
             if criterion.get("aggregation", "top_plus_depth") not in TEAM_AGGREGATIONS:
                 raise ValueError(f"criterion {cid}: unknown aggregation")
+        elif ctype == "market_fit":
+            pass  # reads the founder-vs-company overlap captured in the context
         else:
             raise ValueError(f"criterion {cid}: unknown type {ctype!r}")
         hl = criterion.get("half_life_days")
@@ -449,11 +471,16 @@ def build_context(conn, entity_type: str, entity_id: str, *, score_kind: str) ->
         context["enrichment_requested"] = True
         if score_kind == "company_quality":
             team = [dict(r) for r in conn.execute(
-                "SELECT cp.person_id, cp.relationship_type, cp.title, p.quality_score, p.quality_state "
+                "SELECT cp.person_id, cp.relationship_type, cp.title, p.full_name, p.quality_score, p.quality_state "
                 "FROM company_people cp JOIN people p ON p.person_id=cp.person_id WHERE cp.company_id=? "
                 "AND p.status='active' AND cp.relationship_type IN ('founder','co_founder','ceo','cto') "
                 "ORDER BY cp.person_id", (entity_id,))]
             context["team"] = team
+            if company:
+                fit = market_fit.build(conn, company, team)
+                context["market_fit"] = fit
+                context["availability"]["founder_background"] = bool(fit["members"])
+                context["availability"]["company_focus"] = bool(fit["company_areas"])
     return context
 
 
@@ -569,6 +596,21 @@ def evaluate(definition: dict[str, Any], context: dict[str, Any], *, as_of: date
                     "group": "team", "age": None,
                 })
                 missing = []
+        elif ctype == "market_fit":
+            fit_input = context.get("market_fit") or {}
+            fit = market_fit.best_fit(fit_input)
+            if fit and not missing:
+                member = fit["member"]
+                candidates.append({
+                    "signal": {"signal_id": "", "strength": fit["strength"], "confidence": fit["confidence"],
+                               "source": "founder_market_fit",
+                               "explanation": market_fit.explain(fit, fit_input["company_areas"]),
+                               "value": {"person_id": member["person_id"], "shared_areas": fit["shared"],
+                                         "founder": {a: member["areas"][a] for a in fit["shared"]},
+                                         "company": {a: fit_input["company_areas"][a] for a in fit["shared"]}}},
+                    "earned": weight * fit["strength"] * fit["confidence"], "fresh": 1.0, "expired": False,
+                    "conflict": False, "group": "fact:founder_market_fit", "age": None,
+                })
         candidates.sort(key=lambda c: -c["earned"])
         chosen = None
         correlated_with = ""
@@ -670,6 +712,10 @@ def _compact_evidence(contribution: dict[str, Any]) -> list[dict[str, Any]]:
     compact = []
     for item in contribution.get("evidence") or []:
         value = item.get("value") or {}
+        if "shared_areas" in value:
+            # Founder-market fit: which founder, which areas. The phrases are in the reason.
+            compact.append({"person_id": value.get("person_id", ""), "shared_areas": value["shared_areas"]})
+            continue
         fact = value.get("fact") or {}
         compact.append({"match": value.get("match", ""),
                         "fact": {k: fact[k] for k in ("institution", "organization", "title", "degree") if fact.get(k)}})

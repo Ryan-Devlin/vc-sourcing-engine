@@ -34,7 +34,7 @@ from urllib.parse import urlsplit
 
 from . import entities
 from .enrichment import record_usage
-from .util import as_bool, dumps, loads, parse_time, utc_now
+from .util import as_bool, dumps, eastern_day_start, loads, parse_time, utc_now
 
 _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT / "zone-universe" / "src") not in sys.path:
@@ -162,7 +162,7 @@ def candidates(conn, limit: int) -> list[str]:
 
 
 def used_today(conn) -> int:
-    day_start = datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00")
+    day_start = eastern_day_start()
     return int(conn.execute(
         "SELECT COALESCE(SUM(units),0) AS n FROM provider_usage WHERE provider='rdap' AND occurred_at>=?", (day_start,)
     ).fetchone()["n"])

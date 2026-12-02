@@ -46,7 +46,7 @@ from .normalize import (
     classify_linkedin, looks_like_person_name, normalize_domain, normalize_host, normalize_url,
     slug_matches_name,
 )
-from .util import age_days, content_hash, dumps, loads, new_id, stable_id, utc_now
+from .util import age_days, content_hash, dumps, eastern_today, loads, new_id, stable_id, utc_now
 
 USER_AGENT = os.getenv("INTEL_CRAWLER_USER_AGENT", "SourcingIntelligenceBot/1.0 (+venture research; respects robots.txt)")
 MAX_BYTES = 2_000_000
@@ -1046,7 +1046,7 @@ def select_crawl_candidates(conn, *, limit: int = 50, seed: str | None = None) -
     above.sort(key=lambda item: -item["priority"])
     explore_n = int(round(limit * float(config["exploration_rate"])))
     chosen = [dict(item, reason="threshold") for item in above[: max(0, limit - explore_n)]]
-    rng = random.Random(seed or utc_now()[:10])
+    rng = random.Random(seed or eastern_today())
     rng.shuffle(below)
     chosen += [dict(item, reason="exploration") for item in below[:explore_n]]
     return chosen

@@ -85,8 +85,11 @@ def test_listing_carries_the_first_screening_date(path, classified_at):
 
 def test_calendar_days_not_elapsed_hours():
     """Something added at 11pm yesterday must read "Yesterday" this morning,
-    not "Today" -- the column is compared against dates, not durations."""
-    assert "startOfToday" in DOMAIN_JS and "startOfThen" in DOMAIN_JS
+    not "Today" -- the column is compared against dates, not durations.
+    The days are Eastern calendar days (executed in domain.test.js)."""
+    window = DOMAIN_JS[DOMAIN_JS.index("export function easternDaysAgo"):]
+    assert "easternDateKey(value)" in window and "easternDateKey(now)" in window
+    assert "easternDaysAgo(value, now)" in DOMAIN_JS
     assert '"Yesterday"' in DOMAIN_JS
     assert '"Today"' in DOMAIN_JS
 
@@ -95,4 +98,6 @@ def test_a_missing_date_renders_a_dash_not_today():
     """No date is not the same claim as "arrived today"."""
     window = DOMAIN_JS[DOMAIN_JS.index("export function daysAgoLabel"):]
     assert 'if (!value) return "—";' in window
-    assert 'Number.isNaN(observed.getTime())) return "—"' in window
+    assert 'if (days === null) return "—";' in window
+    # An unparseable date yields no calendar day, hence null, hence the dash.
+    assert 'Number.isNaN(instant.getTime()) ? "" :' in DOMAIN_JS

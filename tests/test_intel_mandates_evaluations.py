@@ -212,7 +212,7 @@ def test_blind_review_hides_scores_until_submission(intel_conn):
         confidence=3, mandate_id=mandate["mandate_id"])
     assert evaluation["blind"] is True
     assert evaluation["mandate_version_id"] == f"{mandate['mandate_id']}:v1"
-    assert evaluation["score_snapshot"]["company_quality"]["config_id"] == "company_quality:standard:v1"
+    assert evaluation["score_snapshot"]["company_quality"]["config_id"] == "company_quality:standard:v2"
     revealed = evaluations.review_payload(intel_conn, alpha["workspace_id"], owner["member_id"], "company", cid)
     assert revealed["revealed"] and "scores" in revealed and revealed["mandate_evaluations"]
     assert {e["verdict"] for e in revealed["team_evaluations"]} == {"monitor", "worth_outreach"}

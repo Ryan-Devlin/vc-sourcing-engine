@@ -90,12 +90,46 @@ configs use `allow` to reproduce the historical method.
 | `founder_quality:legacy-290:v1` | | Elite education 60, notable employer 60, US 10, olympiad 100, research 60 |
 | `founder_temperature:standard:v1` | ✓ | Per-signal half-lives, exclusive correlation |
 | `founder_temperature:legacy-585:v1` | | Domain live 150, founded 150, career move 150, became founder 100, stealth 35; 180-day decay |
-| `company_quality:standard:v1` | ✓ | 20/15/15/15/10/10/10/5; `include_team` toggles the founding-team criterion |
+| `company_quality:standard:v2` | ✓ | v1 plus founder-market fit (10): 20/15/15/15/10/10/10/10/5 of 110 points |
+| `company_quality:standard:v1` | | 20/15/15/15/10/10/10/5; `include_team` toggles the founding-team criterion |
 | `company_temperature:standard:v1` | ✓ | 20/20/15/15/15/5/5/5 with event-specific half-lives |
 
 All weights are initial defaults, **not validated predictive weights**. The
 legacy configs reproduce the framework as specified; its exact historical
 implementation was not in this repository.
+
+A newly installed built-in version replaces the older built-in default of
+the same name once, when it is first installed. Choosing a different default
+afterwards, including the older version, is respected.
+
+## Founder-market fit
+
+`company_quality:standard:v2` credits a founder whose **past** work matches
+what the company builds (criterion type `market_fit`, 10 of 110 points, about
+9% at most). Both sides are read through one deterministic taxonomy of
+expertise areas in `intel/market_fit.py`: technical areas (computer vision &
+3D, language models, robotics, security, chips, biology, energy, ...) and
+market areas (manufacturing, logistics, healthcare, finance, defense, ...).
+
+- **Founder side:** prior jobs (not the job at this company), education,
+  publications, the headline, and bio sentences that speak about the past
+  ("previously", "spent", "PhD", ...) and do not name the company. Team-page
+  bios describing the current startup are ignored, or every founder would
+  look like a perfect fit.
+- **Company side:** description and home, about and research pages; not
+  team, careers, press or blog pages.
+- **Strength:** 0.8 for a shared technical area, 0.6 for a shared market
+  area, +0.2 when both kinds are shared, +0.1 per further shared area (max 1).
+  **Confidence** comes from the founder-side source: employment 0.85
+  (verified 0.9), publication 0.85, bio 0.75, headline 0.7, education 0.65.
+  The best-fitting founder counts.
+- Unknown on either side earns nothing and is not held against the company.
+  "No fit" (`confirmed_negative`) is recorded only when both the founder's
+  expertise and the company's focus are known and do not overlap.
+
+Example: a founder who "worked on vision models" at a research lab, building
+"3D world models of factory floors", shares *computer vision & 3D* with the
+company: 10 × 0.8 × 0.75 = 6 points, with both phrases in the explanation.
 
 ## Change weights / decay / lists
 

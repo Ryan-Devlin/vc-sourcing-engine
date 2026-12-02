@@ -20,6 +20,7 @@ import time
 import traceback
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import websockets
 from dotenv import load_dotenv
@@ -145,6 +146,11 @@ _last_claude_attempt = 0.0
 # in-flight task so it is not garbage collected mid-run and so a slow attempt
 # can never overlap itself.
 _claude_task: "asyncio.Task | None" = None
+
+def eastern_today() -> str:
+    """Today's America/New_York date: the calendar the daily counters use."""
+    return datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -641,7 +647,7 @@ def record_intake_daily(
     and subtracting it would silently eat a real earlier count.
     """
     stamp = utc_now()
-    today = day or stamp[:10]
+    today = day or eastern_today()
     rows = [("", int(observed or 0))]
     rows += [(str(reason), int(count or 0)) for reason, count in drops.items()]
     pending = [(reason, count) for reason, count in rows if count > 0]
@@ -667,7 +673,7 @@ def read_intake_daily(
     day: str = "",
 ) -> dict[str, dict[str, int]]:
     """One day's intake, as ``{source: {"": observed, reason: dropped}}``."""
-    today = day or utc_now()[:10]
+    today = day or eastern_today()
     out: dict[str, dict[str, int]] = {}
     for row in conn.execute(
         "SELECT source, reason, count FROM intake_daily WHERE day = ?",

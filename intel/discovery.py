@@ -18,7 +18,7 @@ from typing import Any, Callable, Protocol
 
 from . import entities
 from .normalize import normalize_domain, normalize_url
-from .util import age_days, dumps, new_id, stable_id, utc_now
+from .util import age_days, dumps, eastern_today, new_id, stable_id, utc_now
 
 
 @dataclass
@@ -328,7 +328,7 @@ def run_provider(conn, name: str, *, limit: int = 500) -> dict[str, Any]:
             return {"provider": name, "status": "cooldown"}
     watermark = state["watermark"] if state else ""
     started = utc_now()
-    run_id = stable_id("prun", name, started[:10]) if daily_budget else new_id("prun")
+    run_id = stable_id("prun", name, eastern_today()) if daily_budget else new_id("prun")
     reserved = conn.execute(
         "INSERT INTO provider_runs(run_id,provider,status,watermark_before,started_at) VALUES (?,?,?,?,?) "
         "ON CONFLICT(run_id) DO NOTHING", (run_id, name, "running", watermark, started),

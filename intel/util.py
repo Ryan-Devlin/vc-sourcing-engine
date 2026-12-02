@@ -6,12 +6,36 @@ import hashlib
 import json
 import math
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
+
+# Timestamps are stored in UTC. Every calendar boundary (a day's quota, a
+# month's budget, a weekly release) and every date shown to people is Eastern.
+EASTERN = ZoneInfo("America/New_York")
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def eastern_today(now: datetime | None = None) -> str:
+    """Today's Eastern calendar date, e.g. for once-a-day job keys."""
+    return (now or datetime.now(timezone.utc)).astimezone(EASTERN).date().isoformat()
+
+
+def eastern_midnight(day: date) -> str:
+    """The UTC instant an Eastern calendar day starts, comparable with stored timestamps."""
+    return (datetime.combine(day, time.min, EASTERN).astimezone(timezone.utc)
+            .isoformat(timespec="microseconds").replace("+00:00", "Z"))
+
+
+def eastern_day_start(now: datetime | None = None) -> str:
+    return eastern_midnight(date.fromisoformat(eastern_today(now)))
+
+
+def eastern_month_start(now: datetime | None = None) -> str:
+    return eastern_midnight(date.fromisoformat(eastern_today(now)).replace(day=1))
 
 
 def new_id(prefix: str = "") -> str:

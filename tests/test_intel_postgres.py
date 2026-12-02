@@ -114,6 +114,25 @@ def test_postgres_job_claim_skips_locked_rows(pg_intel):
         other.close()
 
 
+def test_postgres_weekly_deal_flow_publishes_ranked_startup(pg_intel, monkeypatch):
+    from datetime import date, datetime, timezone
+
+    from intel import entities, weekly
+
+    monkeypatch.setattr(entities, "utc_now", lambda: "2026-11-25T13:00:00Z")
+    person = entities.upsert_person(pg_intel, full_name="Founder Synthetic")[0]
+    company = entities.upsert_company(pg_intel, domain="weekly-synthetic.ai")[0]
+    entities.link_person_company(pg_intel, person_id=person, company_id=company, relationship_type="co_founder")
+    pg_intel.execute("UPDATE people SET quality_score=90, quality_state='scored' WHERE person_id=?", (person,))
+    pg_intel.execute("UPDATE companies SET quality_score=70, quality_state='scored' WHERE company_id=?", (company,))
+    release = date(2026, 11, 30)
+    now = datetime(2026, 11, 30, 5, tzinfo=timezone.utc)
+    assert weekly.publish(pg_intel, release, now=now)["startups"] == 1
+    assert weekly.publish(pg_intel, release, now=now)["status"] == "already_published"
+    [row] = weekly.read_release(pg_intel)["rows"]
+    assert row["person_id"] == person and row["company_id"] == company and row["score"] == 80
+
+
 def test_postgres_apify_dispatch_claims_one_batch(pg_intel, monkeypatch):
     from intel import enrichment, entities, jobs
     from intel_synthetic import TOBIAS_URL

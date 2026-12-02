@@ -24,7 +24,7 @@ import io
 import os
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
@@ -32,7 +32,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import (analytics, curation, db, discovery, enrichment, entities, evaluations, jobs, llm, maintenance, mandates,
-               outreach, pipeline, queries, rdap, scoring, settings, signals, workspaces)
+               outreach, pipeline, queries, rdap, scoring, settings, signals, weekly, workspaces)
 from .providers import manual
 from .util import as_bool, dumps
 
@@ -359,6 +359,15 @@ def add_member(body: MemberCreate, member: dict = Depends(can("manage_members"))
 
 
 # ------------------------------------------------------------- overview
+
+@router.get("/weekly-deal-flow")
+def weekly_deal_flow(week: date | None = None, all_weeks: bool = False, limit: int = Query(50, ge=1, le=100),
+                     offset: int = Query(0, ge=0), member: dict = Depends(can("view"))):
+    if week and all_weeks:
+        raise HTTPException(400, "Choose a specific release or all published pairs")
+    return _with_conn(lambda c: weekly.read_release(c, week, all_weeks=all_weeks, limit=limit, offset=offset),
+                      read_only=True)
+
 
 @router.get("/overview")
 def overview(member: dict = Depends(can("view"))):

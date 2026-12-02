@@ -16,7 +16,7 @@ from bs4 import BeautifulSoup
 from ..classify import classify_text
 from ..discovery import Observation, PersonRef, register_provider
 from ..normalize import classify_linkedin, normalize_domain, normalize_url
-from ..util import as_bool, content_hash, dumps, loads, utc_now
+from ..util import as_bool, content_hash, dumps, eastern_today, loads, utc_now
 from ..website import RobotsPolicy, SafeFetcher
 
 HN_API = "https://hacker-news.firebaseio.com/v0"
@@ -132,8 +132,9 @@ class CrossrefProvider:
         topics = self.topics
         cap = max(1, min(limit, self.batch_limit))
         cursor = int(watermark or 0) % len(topics)
-        cutoff = (datetime.now(timezone.utc).date() - timedelta(days=120)).isoformat()
-        indexed_since = (datetime.now(timezone.utc).date() - timedelta(days=14)).isoformat()
+        today = date.fromisoformat(eastern_today())
+        cutoff = (today - timedelta(days=120)).isoformat()
+        indexed_since = (today - timedelta(days=14)).isoformat()
         params = {
             "query.bibliographic": topics[cursor], "rows": cap, "sort": "score",
             "filter": f"has-authenticated-orcid:1,from-pub-date:{cutoff},from-index-date:{indexed_since}",

@@ -45,9 +45,25 @@ def _setup_two_firms(intel_conn):
 
 def test_unauthenticated_requests_are_rejected(client):
     assert client.get("/api/intel/session").json() == {"authenticated": False}
-    for path in ("/api/intel/overview", "/api/intel/mandates", "/api/intel/outreach", "/api/intel/jobs"):
+    for path in ("/api/intel/weekly-deal-flow", "/api/intel/overview", "/api/intel/mandates", "/api/intel/outreach", "/api/intel/jobs"):
         assert client.get(path).status_code == 401
     assert client.post("/api/intel/companies/search", json={}).status_code == 401
+
+
+def test_weekly_deal_flow_viewer_gets_published_data_only(client, intel_conn):
+    from datetime import date, datetime, timezone
+
+    from intel import weekly
+
+    _setup_two_firms(intel_conn)
+    viewer = _member_client("alpha", "vic", "viewer-pass-1")
+    endpoint = "/api/intel/weekly-deal-flow"
+    assert viewer.get(endpoint).json() == {"weeks": [], "release": None, "total": 0, "rows": []}
+    release = date(2026, 3, 9)
+    weekly.publish(intel_conn, release, now=datetime(2026, 3, 9, 5, 0, tzinfo=timezone.utc))
+    intel_conn.commit()
+    assert viewer.get(endpoint).json()["release"]["release_date"] == release.isoformat()
+    assert viewer.get(endpoint, params={"week": "2026-03-02"}).status_code == 404
 
 
 def test_legacy_admin_maps_to_default_workspace_owner(client):

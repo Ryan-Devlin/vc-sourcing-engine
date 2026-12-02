@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from . import db
-from .util import as_bool, content_hash, dumps, loads, new_id, utc_now
+from .util import as_bool, content_hash, dumps, eastern_day_start, loads, new_id, utc_now
 
 PRICES_PER_MTOK = {  # input, output (USD). Update when pricing changes.
     "claude-opus-5-5": (4.00, 20.00),
@@ -253,7 +253,7 @@ def run_task(conn, task: str, text: str, *, evidence_refs: list[str] | None = No
     if paid:
         used = conn.execute(
             "SELECT COUNT(*) AS n FROM llm_calls WHERE provider='anthropic' AND created_at>=?",
-            (utc_now()[:10],),
+            (eastern_day_start(),),
         ).fetchone()["n"]
         if used >= daily_call_limit():
             return {"ok": False, "cached": False, "call_id": "", "output": None, "error": "Claude daily call limit reached"}
