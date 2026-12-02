@@ -190,6 +190,21 @@ when a live sitemap and team page yield a structurally associated founder
 profile. The crawl then skips the homepage request. Manual crawls always fetch
 the homepage. Set `deep_crawl.source_cache_max_age_hours` to `0` to turn off reuse.
 
+**Who counts as the startup's founder.** Checked against real startup sites,
+whose homepages are full of testimonials and investor logos. A wrong founder
+is worse than a missing one, so:
+
+- Founder, CEO and team cards count only on team, founders, leadership and
+  about pages. On the homepage only a "Jane Doe, co-founder" sentence counts;
+  on blog, press and other pages only the site's own JSON-LD.
+- Testimonial, customer, press and partner sections are skipped. Under an
+  investors or advisors heading the section decides the role ("Founder of
+  Acme" there is an advisor).
+- A leadership title tied to another organisation ("CEO at Vercel", "founder
+  of Gumroad", JSON-LD about a different organisation) is not this company's.
+- Names cannot contain role or page words ("Engineering Blog", "Founder
+  Christian Bach"); a bare name with no role, LinkedIn link or bio is not stored.
+
 ## Person enrichment
 
 Interface ([`intel/enrichment.py`](../../intel/enrichment.py)):
