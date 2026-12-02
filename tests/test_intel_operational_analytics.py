@@ -26,7 +26,9 @@ def test_page_hydration_and_crawl_selection_use_constant_round_trips(intel_conn)
     conn.statements = 0
     founders = queries.rank_people(conn, workspace_id="test", limit=50)["rows"]
     assert len(founders) == 50 and founders[0]["company"]["relationship_type"] == "founder"
-    assert conn.statements <= 9
+    # Constant, not per row. Latest activity is one indexed lookup for the
+    # page rather than an aggregate over every founder's signals.
+    assert conn.statements <= 10
     conn.statements = 0
     selected = website.select_crawl_candidates(conn, limit=25)
     assert conn.statements == 2

@@ -344,22 +344,77 @@ SECTION_ROLES = {
 }
 
 
-def classify_role(title: str, section: str = "") -> tuple[str, float]:
+# Pages where a startup lists its own people. Elsewhere (the homepage, blog,
+# customer stories, press) names next to "CEO" are mostly someone else's:
+# testimonials, investors, authors.
+LEADERSHIP_PAGE_KINDS = {"founders", "team", "leadership", "about"}
+_LEADER_ROLES = {"founder", "co_founder", "ceo", "cto", "executive", "board_member"}
+# Sections that list other companies' people.
+_EXTERNAL_SECTION = re.compile(
+    r"\btestimonials?\b|\bwhat (?:people|our (?:customers|clients|users)|they|founders|teams) (?:are )?say"
+    r"|\bloved by\b|\btrusted by\b|\bcustomers?\b|\bclients?\b|\bcase stud|\bwall of love\b|\breviews?\b"
+    r"|\bin the (?:news|press)\b|\bpress\b|\bpartners\b|\bcommunity\b|\bspeakers?\b",
+    re.I,
+)
+# "CEO at Vercel", "Founder of Gumroad", "CTO @ Acme", "CEO, Figma".
+_AFFILIATION = re.compile(
+    r"(?:\bat\b|@|\bof\b|,|\|)\s*([A-Z][A-Za-z0-9&.\-]*(?:\s+[A-Z][A-Za-z0-9&.\-]*){0,3})")
+_ROLE_WORD = re.compile(r"^(?:co-?founder|founder|ceo|cto|coo|cfo|cmo|cpo|chief|president|head|vp|vice|director|"
+                        r"lead|principal|senior|staff|managing|general|board|chair|partner|the|our|and)\b", re.I)
+
+
+def site_keys(url: str, *names: str) -> set[str]:
+    """Normalised names this site goes by: its domain stem plus any given names."""
+    host = urlsplit(url if "//" in url else f"https://{url}").hostname or ""
+    parts = [p for p in host.lower().split(".") if p and p != "www"]
+    keys = {parts[-2]} if len(parts) >= 2 else set(parts)
+    for name in names:
+        key = re.sub(r"[^a-z0-9]", "", str(name or "").lower())
+        if len(key) >= 3:
+            keys.add(key)
+    return {k for k in keys if len(k) >= 2}
+
+
+def external_affiliation(text: str, keys: set[str]) -> str:
+    """The other organisation a role belongs to ("CEO at Vercel" -> "Vercel"), or ""."""
+    if not keys:
+        return ""
+    for match in _AFFILIATION.finditer(str(text or "")):
+        org = match.group(1).strip(" .,-")
+        if not org or _ROLE_WORD.match(org):
+            continue
+        org_key = re.sub(r"[^a-z0-9]", "", org.lower())
+        if len(org_key) < 2:
+            continue
+        if any(key in org_key or (len(org_key) >= 3 and org_key in key) for key in keys):
+            return ""
+        return org
+    return ""
+
+
+def classify_role(title: str, section: str = "", keys: set[str] | None = None) -> tuple[str, float]:
     """Relationship type and confidence from a title (and section heading).
 
     Combined titles take the strongest founder/executive reading:
-    "Co-founder & CEO" is a co-founder. Unknown stays unknown.
+    "Co-founder & CEO" is a co-founder. Unknown stays unknown. Under an
+    advisors or investors heading the section decides: "Founder of Acme" there
+    is an advisor who founded a different company. A leadership title tied to
+    another organisation ("CEO at Vercel") is ``external``, not this
+    company's leader.
     """
     text = " ".join(str(title or "").lower().split())
+    section_role = _section_role(section)
+    if section_role in {"advisor", "investor"}:
+        return section_role, 0.65
     for role, pattern, confidence in ROLE_PATTERNS:
         if text and re.search(pattern, text):
+            if role in _LEADER_ROLES and keys and external_affiliation(title, keys):
+                return "external", 0.3
             if role in {"co_founder", "founder"}:
                 return role, confidence
-            section_role = _section_role(section)
             if section_role and role in {"executive", "employee"}:
                 return section_role, 0.65
             return role, confidence
-    section_role = _section_role(section)
     if section_role:
         return section_role, 0.6
     return "unknown", 0.2
@@ -434,7 +489,7 @@ def _types(item: dict) -> set[str]:
     return {str(t).lower() for t in _as_list(item.get("@type"))}
 
 
-def _people_from_jsonld(blocks: list[dict], url: str) -> list[ExtractedPerson]:
+def _people_from_jsonld(blocks: list[dict], url: str, keys: set[str] | None = None) -> list[ExtractedPerson]:
     people: list[ExtractedPerson] = []
 
     def add(person: dict, implied_role: str = "") -> None:
@@ -442,7 +497,7 @@ def _people_from_jsonld(blocks: list[dict], url: str) -> list[ExtractedPerson]:
         if not looks_like_person_name(name):
             return
         title = str(person.get("jobTitle", "") or implied_role)
-        role, conf = classify_role(title)
+        role, conf = classify_role(title, keys=keys)
         if implied_role == "founder" and role not in {"founder", "co_founder"}:
             role, conf = "founder", 0.9
         linkedin = ""
@@ -462,6 +517,9 @@ def _people_from_jsonld(blocks: list[dict], url: str) -> list[ExtractedPerson]:
         if "person" in types:
             add(block)
         if types & {"organization", "corporation", "localbusiness", "softwareapplication"}:
+            org = " ".join(str(block.get("name") or "").split())
+            if keys and org and external_affiliation(f"at {org}", keys):
+                continue  # structured data about a different organisation
             for founder in _as_list(block.get("founder")) + _as_list(block.get("founders")):
                 if isinstance(founder, dict):
                     add(founder, implied_role="founder")
@@ -543,7 +601,8 @@ def _bio_in(card, name: str, title: str) -> str:
     return long[0][:600] if long else ""
 
 
-def _people_from_cards(soup: BeautifulSoup, url: str) -> tuple[list[ExtractedPerson], list[str]]:
+def _people_from_cards(soup: BeautifulSoup, url: str,
+                       keys: set[str] | None = None) -> tuple[list[ExtractedPerson], list[str]]:
     people: dict[str, ExtractedPerson] = {}
     linked_profiles: set[str] = set()
     all_profiles: list[str] = []
@@ -560,7 +619,9 @@ def _people_from_cards(soup: BeautifulSoup, url: str) -> tuple[list[ExtractedPer
             continue
         title = _title_in(card, name)
         section = _nearest_heading(card)
-        role, conf = classify_role(title, section)
+        if _EXTERNAL_SECTION.search(section) and not _section_role(section):
+            continue  # a testimonial or customer quote, with its LinkedIn link
+        role, conf = classify_role(title, section, keys)
         key = name.lower()
         people[key] = ExtractedPerson(
             full_name=name, title=title, role=role, role_confidence=conf, linkedin_url=link.canonical_url,
@@ -579,7 +640,10 @@ def _people_from_cards(soup: BeautifulSoup, url: str) -> tuple[list[ExtractedPer
         title = _title_in(card, name)
         if not title:
             continue
-        role, conf = classify_role(title, _nearest_heading(card))
+        section = _nearest_heading(card)
+        if _EXTERNAL_SECTION.search(section) and not _section_role(section):
+            continue
+        role, conf = classify_role(title, section, keys)
         people[name.lower()] = ExtractedPerson(
             full_name=name, title=title, role=role, role_confidence=conf, bio=_bio_in(card, name, title),
             source_url=url, method="team_card", evidence=text[:300], confidence=0.65,
@@ -591,18 +655,27 @@ def _people_from_cards(soup: BeautifulSoup, url: str) -> tuple[list[ExtractedPer
 # Case-sensitive for the name (capitalised words only), case-insensitive for
 # the title. A global IGNORECASE let "[A-Z]" match link text such as "in" and
 # produced people named "in Priya Raman".
+# The name and title must read as a sentence ("Jane Doe, co-founder" or
+# "Jane Doe is our founder"): page text is flattened, so "Jane Doe Founder"
+# is usually two adjacent card fields, often from a testimonial.
 _INLINE_FOUNDER = re.compile(
-    r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z'\-]+){1,3}),?\s+(?i:is\s+)?(?i:our\s+|the\s+)?"
-    r"((?i:(?:co-?founder|founder)(?:\s+(?:and|&)\s+(?:ceo|cto|chief [a-z]+ officer))?|ceo(?:\s+and\s+co-?founder)?))",
+    r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z'\-]+){1,3})(?:,\s+|\s+(?i:is)\s+)(?i:our\s+|the\s+)?"
+    r"((?i:(?:co-?founder|founder)(?:\s+(?:and|&)\s+(?:ceo|cto|chief [a-z]+ officer))?|ceo(?:\s+and\s+co-?founder)?))\b",
 )
 
 
-def _people_from_prose(text: str, url: str) -> list[ExtractedPerson]:
-    """'Jane Doe, co-founder and CEO' style mentions in about-page prose."""
+def _people_from_prose(text: str, url: str, keys: set[str] | None = None) -> list[ExtractedPerson]:
+    """'Jane Doe, co-founder and CEO' style mentions in about-page prose.
+
+    "Jane Doe, founder of Gumroad" -- a quote from another company's founder --
+    is skipped.
+    """
     people = []
     for match in _INLINE_FOUNDER.finditer(text[:20000]):
         name, title = match.group(1).strip(), match.group(2).strip()
         if not looks_like_person_name(name):
+            continue
+        if keys and external_affiliation(text[match.start(2):match.end() + 60], keys):
             continue
         role, conf = classify_role(title)
         start = max(0, match.start() - 60)
@@ -634,12 +707,26 @@ def extract_page(html: str, url: str) -> PageExtraction:
         if link.kind == "company" and link.canonical_url:
             company_linkedin = link.canonical_url
             break
-    card_people, orphans = _people_from_cards(soup, url)
+    keys = site_keys(url, og.get("og:site_name", ""))
+    kind = page_kind(url)
+    card_people, orphans = _people_from_cards(soup, url, keys)
     for tag in soup(["script", "style", "noscript", "svg"]):
         tag.decompose()
     text = " ".join(soup.get_text(" ").split())
+
+    def belongs(person: ExtractedPerson) -> bool:
+        # Leadership pages list the startup's own people. The site's own
+        # structured data is trusted anywhere. On the homepage only a plain
+        # "Jane Doe, co-founder" sentence counts -- its cards are testimonials.
+        if person.role == "external":
+            return False
+        if kind in LEADERSHIP_PAGE_KINDS or person.method == "jsonld":
+            return True
+        return kind == "home" and person.method == "prose" and person.role in {"founder", "co_founder"}
+
     people: dict[str, ExtractedPerson] = {}
-    for person in [*_people_from_prose(text, url), *card_people, *_people_from_jsonld(jsonld, url)]:
+    found = [*_people_from_prose(text, url, keys), *card_people, *_people_from_jsonld(jsonld, url, keys)]
+    for person in (p for p in found if belongs(p)):
         key = person.full_name.lower()
         existing = people.get(key)
         if existing is None or person.confidence > existing.confidence:
@@ -860,6 +947,10 @@ def deep_crawl_company(conn, company_id: str, *, fetcher: Fetcher | None = None,
     linked_people: list[str] = []
     for page in extractions:
         for person in page.people:
+            if person.role == "unknown" and not person.linkedin_url and not person.bio:
+                # A bare name with no role, link or bio is usually page text
+                # ("Live Usage", a product name), and is not worth a record.
+                continue
             people_found += 1
             identifiers = {}
             if person.linkedin_url and person.linkedin_association in {"structural", "jsonld"}:

@@ -6,12 +6,14 @@ import json
 import os
 import re
 import shutil
+import time
 import uuid
 from copy import copy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+import anthropic
 from anthropic import Anthropic
 from bs4 import BeautifulSoup
 from openpyxl import Workbook, load_workbook
@@ -163,14 +165,25 @@ Supporting material:
 Return ONLY valid JSON with keys target_company, methodology, and competitors. competitors must be an array of objects with exactly these keys:
 name, website, type_of_player, vertical_broad, approach, summary (max 45 words), hq, total_funding_m, last_round_size_m, date_raised, valuation_m, notable_investors, generating_revenue, partners_brands, notes, founded_years_in_operation, ownership_private_public, sources.
 Dates use YYYY-MM-DD where known. Monetary fields are numeric USD millions or null. founded_years_in_operation should state the founding year and current years in operation when verified."""
-    client = Anthropic()
-    response = client.messages.create(
-        model=MODEL,
-        max_tokens=16000,
-        temperature=0,
-        tools=[{"type": "web_search_20250305", "name": "web_search", "max_uses": 20}],
-        messages=[{"role": "user", "content": prompt}],
-    )
+    # No automatic retries: a timed-out or dropped research request may already
+    # have been billed (up to 20 web searches and 16k output tokens), and the
+    # SDK's retry would pay for it again. Rate-limit and overload responses are
+    # rejected before any work is done, so only those are retried here.
+    client = Anthropic(max_retries=0)
+    for attempt in range(3):
+        try:
+            response = client.messages.create(
+                model=MODEL,
+                max_tokens=16000,
+                temperature=0,
+                tools=[{"type": "web_search_20250305", "name": "web_search", "max_uses": 20}],
+                messages=[{"role": "user", "content": prompt}],
+            )
+            break
+        except (anthropic.RateLimitError, anthropic.OverloadedError):
+            if attempt == 2:
+                raise
+            time.sleep(20 * (attempt + 1))
     text = "\n".join(block.text for block in response.content if getattr(block, "type", "") == "text")
     return _json_object(text)
 

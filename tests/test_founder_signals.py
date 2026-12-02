@@ -1025,3 +1025,30 @@ def test_candidates_expose_a_neutral_fit_score_alias():
            "identity_confidence": 95, "glasswing_fit_score": 61}
     value = founder_signals._candidate_dict(row)
     assert value["legacy_thesis_fit_score"] == 61
+
+
+def test_old_raw_history_is_trimmed_but_scoring_windows_are_kept(monkeypatch, tmp_path):
+    database = setup_store(monkeypatch, tmp_path)
+    candidate = fs.create_candidate({"full_name": "History Synthetic"})["candidate_id"]
+    now = datetime.now(timezone.utc)
+    with classification_store.connect_store(database) as conn:
+        for event_id, age in (("recent", 10), ("windowed", 230), ("payload-old", 300), ("ancient", 500)):
+            conn.execute(
+                "INSERT INTO founder_github_events(event_id,candidate_id,username,event_type,repo_name,"
+                "organization,event_created_at,collected_at,payload_json) VALUES (?,?,?,?,?,?,?,?,?)",
+                (event_id, candidate, "someone", "PushEvent", "o/r", "o",
+                 (now - timedelta(days=age)).isoformat(), fs.utc_now(), '{"commits": 3}'))
+        for n in range(25):
+            conn.execute(
+                "INSERT INTO founder_score_snapshots(snapshot_id,candidate_id,talent_score,transition_score,"
+                "glasswing_fit_score,identity_confidence,signal_confidence,overall_score,explanation_json,"
+                "score_version,calculated_at) VALUES (?,?,1,1,1,1,1,1,'{}','v',?)",
+                (f"snap-{n:02d}", candidate, (now - timedelta(days=n)).isoformat()))
+        conn.commit()
+    result = fs.prune_founder_history(now=now)
+    assert result == {"events_deleted": 1, "payloads_stripped": 2, "score_snapshots_deleted": 5}
+    with classification_store.connect_store(database, read_only=True) as conn:
+        events = {r["event_id"]: r["payload_json"] for r in conn.execute("SELECT event_id, payload_json FROM founder_github_events")}
+        newest = conn.execute("SELECT min(calculated_at) AS oldest FROM founder_score_snapshots").fetchone()["oldest"]
+    assert events == {"recent": '{"commits": 3}', "windowed": "{}", "payload-old": "{}"}
+    assert newest >= (now - timedelta(days=19, hours=1)).isoformat()

@@ -230,6 +230,11 @@ def looks_like_person_name(value: str) -> bool:
         "the", "our", "team", "about", "us", "and", "of", "for", "with", "meet",
         "contact", "careers", "leadership", "founders", "company", "read", "more",
         "learn", "join", "board", "advisors", "investors", "view", "profile",
+        # Role and page words: "Karri Saarinen Co-founder", "Founder Christian
+        # Bach", "Engineering Blog", "Authors Jane Doe" are not names.
+        "founder", "co-founder", "cofounder", "ceo", "cto", "coo", "cfo", "cmo", "cpo", "vp",
+        "author", "authors", "angel", "angels", "blog", "newsletter", "podcast", "engineering",
+        "spotlight", "docs", "pricing", "changelog", "customers", "testimonials",
     }
     if any(w.lower().strip(".,") in stop for w in words):
         return False

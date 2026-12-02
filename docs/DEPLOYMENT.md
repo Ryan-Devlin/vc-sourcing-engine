@@ -48,6 +48,12 @@ would duplicate that work.
 
 Database migrations run automatically when a service starts.
 
+**Connections.** Each process keeps a small pool per store it uses (up to
+`GLASSWING_DB_POOL_SIZE`=8 per store, plus `INTEL_DB_POOL_SIZE`=4 for the intel
+layer), opened on demand and closed after five idle minutes. On a small
+managed Postgres (100 connections or fewer) running every service, set
+`GLASSWING_DB_POOL_SIZE=4` and `INTEL_DB_POOL_SIZE=2`.
+
 ## Disk
 
 Nothing on local disk is needed to keep data: an ephemeral filesystem is

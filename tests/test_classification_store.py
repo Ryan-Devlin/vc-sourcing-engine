@@ -1,6 +1,7 @@
 import json
 import inspect
 import os
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import pytest
@@ -1139,7 +1140,10 @@ def test_claude_queue_recovers_and_audit_is_append_only(tmp_path):
     claimed = classification_store.claim_claude_review(path=database)
     assert claimed["domain"] == "example.ai"
     assert classification_store.claude_review_status("example.ai", path=database)["status"] == "reviewing"
-    assert classification_store.recover_claude_review_queue(path=database) == 1
+    # A review still inside its run time may be running in another process.
+    assert classification_store.recover_claude_review_queue(path=database) == 0
+    later = datetime.now(timezone.utc) + timedelta(seconds=classification_store.CLAUDE_REVIEW_STALE_SECONDS + 60)
+    assert classification_store.recover_claude_review_queue(path=database, now=later) == 1
     assert classification_store.claude_review_status("example.ai", path=database)["status"] == "queued"
     classification_store.finish_claude_review("example.ai", path=database)
     assert classification_store.claude_review_status("example.ai", path=database)["status"] == "completed"
