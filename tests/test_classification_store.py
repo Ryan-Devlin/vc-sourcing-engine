@@ -1218,14 +1218,14 @@ def test_postgres_connections_pin_the_public_schema():
         store.connect_store(read_only=True)
         assert any("SET search_path TO public" in s for s in statements), statements
         statements.clear()
-        store._MIGRATED_POSTGRES_TARGETS.add("PIPELINE_DATABASE_URL")
+        store._MIGRATED_POSTGRES_TARGETS.add(store._migration_key("PIPELINE_DATABASE_URL"))
         store.connect_store()
         assert any("SET search_path TO public" in s for s in statements), statements
     finally:
         store.connect_postgres = original_connect
         store.migrate = original_migrate
         store.classification_database_env_var = original_env
-        store._MIGRATED_POSTGRES_TARGETS.discard("PIPELINE_DATABASE_URL")
+        store._MIGRATED_POSTGRES_TARGETS.discard(store._migration_key("PIPELINE_DATABASE_URL"))
 
 
 def test_explicit_domain_query_returns_persisted_green_flags(tmp_path):

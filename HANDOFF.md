@@ -153,7 +153,9 @@ Full list with defaults: `.env.example` and `docs/intel/OPERATIONS.md`.
 
 ## 8. Before the first deployment
 
-Follow `docs/DEPLOYMENT.md`. In short:
+Follow `docs/DEPLOYMENT.md`. Moving data between hosts is one repeatable
+process: `python transfer.py export|import|verify` (see "Moving to a new host"
+there). In short:
 
 - [ ] Postgres, and `DATABASE_URL` on every service.
 - [ ] `GLASSWING_ADMIN_PASSWORD` and `INTEL_SESSION_SECRET` on web (a deployed

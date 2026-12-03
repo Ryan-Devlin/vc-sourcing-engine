@@ -254,11 +254,18 @@ def prepare_stores() -> list[str]:
     what is missing, under the store's own migration lock, so concurrent
     starts are safe. Returns the stores that could not be prepared.
     """
+    import form_d
     from intel import db as intel_db
     from runtime_control import read_schedule_state
 
+    def form_d_tables() -> None:
+        with connect_store() as conn:
+            form_d._schema(conn)
+            conn.commit()
+
     steps = {
         "screening": lambda: connect_store().close(),
+        "SEC Form D": form_d_tables,
         "pipeline queue": lambda: connect_pipeline_db().close(),
         ".AI corpus": lambda: ai_connect(AI_SEARCH_DB).close(),
         "zone corpus": lambda: zone_connect(ZONE_UNIVERSE_DB).close(),

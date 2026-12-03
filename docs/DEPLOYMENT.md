@@ -25,7 +25,8 @@ Nothing is hosted today. This is the checklist for when a host is chosen.
 | `GITHUB_TOKEN` | optional | Founder signals (talent monitor) collection. |
 | `LEGACY_RETENTION_APPLY` | later | Turns screening-store deletion on after you have read the report (see OPERATIONS.md). |
 
-Everything else has a working default; the full list is in `.env.example`.
+`.env.deploy.example` lists just these. Everything else has a working
+default; the full list is in `.env.example`.
 `GLASSWING_RUNTIME_MODE=cloud` is already set in the image: each worker runs
 as its own service, and the web app does not spawn workers itself.
 
@@ -111,6 +112,56 @@ holds local-development paths). Data lives in the `db-data` volume. `docker comp
 CI's `image` job builds the Dockerfile, starts the web app against an empty
 Postgres, checks that the health check and the main dashboards answer, and
 starts the intel worker. If a change breaks a fresh deployment, CI fails.
+
+## Moving to a new host (the same steps every time)
+
+`transfer.py` moves all the data -- every table in every schema -- as one file,
+and checks the result. Use it for the first deploy of existing data, for a
+move between hosts, or to copy production into a test environment.
+
+1. **Pause the old platform** (System health → pause automation) so nothing
+   is written after the export.
+2. **Export** from the old database:
+
+   ```bash
+   python transfer.py export platform.zip --source "$OLD_DATABASE_URL"
+   # or, without a local Python setup (build the image with `docker build -t sourcing-platform:local .`):
+   docker run --rm -v "$PWD:/work" --user "$(id -u):$(id -g)" sourcing-platform:local \
+     python transfer.py export /work/platform.zip --source "$OLD_DATABASE_URL"
+   ```
+
+   This writes `platform.zip` (CSV per table plus a manifest of row counts)
+   and `platform.zip.sha256`.
+3. **Create the new Postgres** and set the settings from `.env.deploy.example`
+   on the new services. Use the same or a newer version of the code there.
+4. **Import** before starting the new services:
+
+   ```bash
+   python transfer.py import platform.zip --target "$NEW_DATABASE_URL"
+   # or with the image:
+   docker run --rm -v "$PWD:/work:ro" sourcing-platform:local \
+     python transfer.py import /work/platform.zip --target "$NEW_DATABASE_URL"
+   ```
+
+   The import creates the tables with the new code, loads every table in
+   foreign-key order in one transaction, moves id sequences past the loaded
+   rows, and checks every row count. It stops without changing anything if
+   the checksum or a count is wrong, and refuses a database that already has
+   data unless you pass `--replace` (for example, when services were started
+   first).
+5. **Start the services and check them:**
+
+   ```bash
+   python transfer.py verify https://new-host.example --password "$GLASSWING_ADMIN_PASSWORD"
+   ```
+
+   It checks the health check, admin sign-in and the main dashboards, and
+   exits non-zero if any fails. CI runs the same check on every image.
+6. Resume automation on the new host. Keep the old one paused for a day,
+   then shut it down.
+
+Local development on SQLite is not transferred; run locally with Docker
+Compose (Postgres) for anything you want to move.
 
 ## After the first deploy
 

@@ -128,16 +128,8 @@ jobs:
             -e PORT=8000 sourcing-platform:ci
           for i in $(seq 1 60); do curl -sf http://localhost:8000/api/healthz && break; sleep 2; done
 
-      - name: Health checks and dashboards answer
-        run: |
-          curl -sf -c jar -X POST http://localhost:8000/api/auth/login \
-            -H 'content-type: application/json' -d '{"password":"ci-admin-password"}'
-          for route in / /api/health /api/intel/weekly-deal-flow /api/retention /api/funnel \
-                       /api/corpus/ai/stats /api/corpus/zone/stats; do
-            code=$(curl -s -b jar -o /dev/null -w '%{http_code}' "http://localhost:8000$route")
-            echo "$route $code"
-            test "$code" = 200
-          done
+      - name: Health checks and dashboards answer (the same check used after a move)
+        run: python3 transfer.py verify http://localhost:8000 --password ci-admin-password
 
       - name: Worker starts
         run: |

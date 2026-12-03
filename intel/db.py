@@ -48,7 +48,7 @@ def schema_name() -> str:
 _FALLBACK_ENV_VARS = ("CLASSIFICATION_DATABASE_URL", "DATABASE_URL", "PIPELINE_DATABASE_URL")
 _MIGRATED: set[str] = set()
 _MIGRATION_LOCK = threading.Lock()
-_POOLS: dict[tuple[str, str, bool], Any] = {}
+_POOLS: dict[tuple[str, str, str, bool], Any] = {}
 _POOLS_LOCK = threading.Lock()
 
 
@@ -86,7 +86,9 @@ def _pool(env_var: str, read_only: bool):
     from psycopg_pool import ConnectionPool
 
     schema = schema_name()
-    key = (env_var, schema, read_only)
+    # The URL is part of the key: one process can point the same variable at a
+    # different database (a transfer, a test) and must not reuse the old pool.
+    key = (env_var, os.environ.get(env_var, ""), schema, read_only)
     with _POOLS_LOCK:
         pool = _POOLS.get(key)
         if pool is not None:
@@ -154,7 +156,9 @@ def connect(path: Path | str | None = None, *, read_only: bool = False):
 
 
 def _ensure_postgres_migrated(env_var: str) -> None:
-    key = f"pg:{env_var}:{schema_name()}"
+    # The resolved URL, not just the variable: one process can point the same
+    # variable at a different database (a transfer, a test).
+    key = f"pg:{env_var}:{os.environ.get(env_var, '')}:{schema_name()}"
     if key in _MIGRATED:
         return
     with _MIGRATION_LOCK:

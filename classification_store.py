@@ -46,6 +46,12 @@ CLASSIFICATION_DATABASE_ENV_VARS = (
 _POSTGRES_MIGRATION_LOCK = threading.Lock()
 _MIGRATED_POSTGRES_TARGETS: set[str] = set()
 
+
+def _migration_key(database_env_var: str) -> str:
+    """Keyed by the resolved URL too: one process can point the same variable
+    at another database (a transfer, a test) and must migrate that one as well."""
+    return f"{database_env_var}:{os.environ.get(database_env_var, '')}"
+
 CORE_COLUMNS = (
     "domain",
     "company_name",
@@ -200,14 +206,15 @@ def connect_store(
         conn.execute("SET search_path TO public")
         if not read_only:
             conn.commit()
-        if not read_only and database_env_var not in _MIGRATED_POSTGRES_TARGETS:
+        migration_key = _migration_key(database_env_var)
+        if not read_only and migration_key not in _MIGRATED_POSTGRES_TARGETS:
             # This connection string is now shared by the web service and
             # the ai-worker/zone-worker cloud services too -- multiple
             # services independently connecting at once would otherwise
             # race to run this same schema DDL and deadlock on conflicting
             # locks (confirmed live for ai_search's identical pattern).
             with _POSTGRES_MIGRATION_LOCK:
-                if database_env_var not in _MIGRATED_POSTGRES_TARGETS:
+                if migration_key not in _MIGRATED_POSTGRES_TARGETS:
                     locked = acquire_advisory_lock_with_timeout(
                         conn,
                         "classification_store_migration_v2",
@@ -218,7 +225,7 @@ def connect_store(
                     # process instead of once for every write request.
                     if locked:
                         migrate(conn)
-                    _MIGRATED_POSTGRES_TARGETS.add(database_env_var)
+                    _MIGRATED_POSTGRES_TARGETS.add(migration_key)
         return conn
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
